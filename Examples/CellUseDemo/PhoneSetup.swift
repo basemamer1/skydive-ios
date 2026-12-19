@@ -146,7 +146,7 @@ struct PhoneSetup: View {
                 if let profile = Bundle.main.url(forResource:"Skydive_Loopback",withExtension:"yaml") {
                     ShareLink(item:profile) { Label("Save or share profile",systemImage:"square.and.arrow.up") }
                 }
-                item("network","Local network","Keep Wi-Fi on and allow Skydive Mi to find this iPhone. Disconnect the VPN in Clash Mi when finished.")
+                item("network","Local network","Keep Wi-Fi on and allow Skydive to find this iPhone. Disconnect the VPN in Clash Mi when finished.")
             }.card()
         case .pair, .pairing:
             if let code = model.pairingCode, stage == .pairing {

@@ -1,4 +1,4 @@
-# Experimental on-device profile for Skydive Mi on iOS.
+# Experimental on-device profile for Skydive on iOS.
 # No remote proxy, external DNS server, subscription or credentials.
 mode: rule
 allow-lan: false
