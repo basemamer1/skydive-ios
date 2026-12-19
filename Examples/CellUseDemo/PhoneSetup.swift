@@ -2,7 +2,6 @@ import DeviceHubMedia
 import SwiftUI
 import DeviceHubClient
 import DeviceHubCore
-import NetworkExtension
 import UIKit
 
 struct PhoneSetup: View {
@@ -43,7 +42,7 @@ struct PhoneSetup: View {
     private var detail: String {
         switch stage {
         case .welcome: return returning ? "Skydive will use your saved pairing. Keep your iPhone unlocked and Wi-Fi on." : "Skydive needs a local connection to see your screen and tap for you. You choose when to share with OpenAI."
-        case .starting: return "Allow the requests from iOS. You may need to enter your iPhone passcode."
+        case .starting: return "Checking the local route. Allow Local Network access if iOS asks."
         case .pair: return "You’ll make a quick visit to Settings. Read the steps first so you know where to go."
         case .pairing:
             return model.pairingCode == nil ? "Stay here until your six-digit code appears." : "Remember these digits before you switch to Settings. Only enter them on this iPhone."
@@ -100,14 +99,14 @@ struct PhoneSetup: View {
                     dismiss()
                 }
             }
-            if !busy && (model.hasSession || !model.devices.isEmpty || model.localConnection.status == .connected) {
+            if !busy && (model.hasSession || !model.devices.isEmpty || model.discoveryActive) {
                 ToolbarItem(placement:.primaryAction) {
                     Menu {
                         if model.hasSession || model.agentRun != nil {
                             Button("Other controls",systemImage:"slider.horizontal.3") { tools = true }
                         }
-                        if model.hasSession || model.localConnection.status == .connected {
-                            Button("Disconnect",systemImage:"power",role:.destructive) { disconnect() }
+                        if model.hasSession || model.discoveryActive {
+                            Button("Disconnect phone",systemImage:"power",role:.destructive) { disconnect() }
                         }
                         if !model.devices.isEmpty {
                             Button("Pair again",systemImage:"arrow.clockwise") { begin(forcePair:true) }
@@ -119,7 +118,7 @@ struct PhoneSetup: View {
         .interactiveDismissDisabled(busy)
         .onAppear {
             if model.phoneReady { stage = .ready }
-            else if model.localConnection.status == .connected && model.initialized && !model.hasSession {
+            else if model.discoveryActive && model.hasLoopbackRoute && model.initialized && !model.hasSession {
                 if model.devices.isEmpty { stage = .pair }
                 else if model.devices.count > 1 || (UserDefaults.standard.string(forKey:"glide.lastPhone").map { saved in
                     !model.devices.contains { $0.id.rawValue == saved }
@@ -143,8 +142,11 @@ struct PhoneSetup: View {
         switch stage {
         case .welcome, .starting:
             VStack(spacing:18) {
-                item("network","Local network","Tap Allow so Skydive can find this iPhone.")
-                item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
+                item("shield","Connect Clash Mi","Import the Skydive Loopback profile in Clash Mi and tap Connect. Allow its VPN configuration. This can replace another VPN.")
+                if let profile = Bundle.main.url(forResource:"Skydive_Loopback",withExtension:"yaml") {
+                    ShareLink(item:profile) { Label("Save or share profile",systemImage:"square.and.arrow.up") }
+                }
+                item("network","Local network","Keep Wi-Fi on and allow Skydive Mi to find this iPhone. Disconnect the VPN in Clash Mi when finished.")
             }.card()
         case .pair, .pairing:
             if let code = model.pairingCode, stage == .pairing {
@@ -212,7 +214,6 @@ struct PhoneSetup: View {
 
     private func disconnect() {
         work?.cancel()
-        model.localConnection.disconnect()
         stage = .welcome
         work = Task { await model.stop() }
     }
@@ -224,12 +225,7 @@ struct PhoneSetup: View {
         work = Task {
             if model.hasSession || model.agentRun != nil || model.initialized { await model.stop() }
             guard !Task.isCancelled else { return }
-            do { try await model.localConnection.connect(displayName:"Skydive") }
-            catch {
-                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }
-                return
-            }
-            guard !Task.isCancelled else { return }
+            guard model.hasLoopbackRoute else { fail(ProbeModel.loopbackHelp); return }
             await model.prepare()
             guard !Task.isCancelled else { return }
             guard model.initialized else { fail("Turn on Wi-Fi and allow Local Network in Skydive’s settings.",settings:true); return }
@@ -241,6 +237,7 @@ struct PhoneSetup: View {
     }
 
     private func pair() {
+        guard model.hasLoopbackRoute else { fail(ProbeModel.loopbackHelp); return }
         stage = .pairing
         guard model.canStart else { fail("Please wait a moment and try again.",pair:true); return }
         model.startPairing()
@@ -280,6 +277,7 @@ struct PhoneSetup: View {
         }
         if model.hasSession || model.connecting { await model.stop() }
         guard !Task.isCancelled else { return }
+        guard model.hasLoopbackRoute else { fail(ProbeModel.loopbackHelp); return }
         explain("Skydive couldn’t reach this iPhone. Keep Wi-Fi on, unlock your phone and check Local Network in Skydive’s settings.",settings:true)
     }
 
@@ -294,7 +292,7 @@ struct PhoneSetup: View {
         case .deviceLocked: fail("Unlock this iPhone and try again.")
         case .deviceBusy: fail("End any other phone control session, then try again.")
         case .developerImageUnavailable,.developerImageIncompatible:
-            fail("Reconnect your iPhone to Xcode on your Mac once to prepare it for control, then try again.")
+            fail("Prepare the matching developer image for this iOS version with your computer, then try again.")
         case .needsPairing,.pairingTimedOut,.pairingRejected,.incorrectPairingCode,.corruptPairingRecord,.peerAuthenticationFailed:
             fail("Start pairing again. Select Skydive in Developer Mode and enter the latest code.",pair:true)
         case .decoderFailed,.mediaStalled: fail("Hold this iPhone upright, unlock it and try again.")

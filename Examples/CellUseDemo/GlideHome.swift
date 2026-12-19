@@ -88,7 +88,7 @@ struct GlideHome: View {
                 guard !Task.isCancelled else { return }
                 switch error as? GlideReconnectError {
                 case .pairing, .choose: setup = true
-                case .tunnel: problem = "Skydive couldn’t start its local VPN. Check for another active VPN and try again."
+                case .tunnel: problem = ProbeModel.loopbackHelp
                 case .network: problem = "Check Wi-Fi and Skydive’s Local Network permission, then try again."
                 case .portrait: problem = "Hold your iPhone upright and tap Start again."
                 case .busy: problem = "Phone control is busy. Try again in a moment."
@@ -283,6 +283,8 @@ private struct SkydiveSettings: View {
             try await model.restorePhone()
             try Task.checkCancellation()
             screenCheck = "Screen capture is working."
+        } catch GlideReconnectError.tunnel {
+            screenCheck = ProbeModel.loopbackHelp
         } catch {
             screenCheck = "Couldn’t connect. Check Phone control and try again."
         }
@@ -321,7 +323,7 @@ private struct SkydiveSettings: View {
                         Label(screenCheck,systemImage:"iphone").font(.subheadline)
                     }
                 } footer: {
-                    Text("Tests screen capture on this iPhone using the local VPN. No ChatGPT session starts.")
+                    Text("Connect Skydive Loopback in Clash Mi first. This tests local screen capture without starting a ChatGPT session.")
                 }
                 if account.signedIn {
                     if consent {

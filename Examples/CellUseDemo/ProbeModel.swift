@@ -1,4 +1,3 @@
-import CellUseTunnel
 import DeviceHubClient
 import DeviceHubCore
 import DeviceHubDiagnostics
@@ -16,8 +15,6 @@ import Vision
 
 @MainActor @Observable
 final class ProbeModel {
-    @ObservationIgnored let localConnection = CellUseTunnelController(
-        providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
     private(set) var advertising = false
     private(set) var pairedNow = false
     private(set) var justPairedDevice: DeviceSummary?
@@ -229,11 +226,15 @@ final class ProbeModel {
         (!extendedRun || (continuedWork.running && ProcessInfo.processInfo.systemUptime - runStartedAt <= 25))
     }
 
-    var routeMode: ConnectionRoute.Mode = .localVPN
-    var vpnPeer = "10.7.0.1"
+    // Clash Mi owns the tunnel. A route check cannot identify the VPN provider.
+    // The native client also checks the route before verification and each new session.
+    private let phoneRoute = try? ConnectionRoute(mode: .localVPN, peer: "10.7.0.1")
+    static let loopbackHelp = "In Clash Mi, select Skydive Loopback and tap Connect. Keep Wi-Fi on, then return here and try again."
+    var hasLoopbackRoute: Bool {
+        guard let phoneRoute else { return false }
+        return VPNRouteCheck.status(for: phoneRoute) == .tunnel
+    }
     private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: .localVPN)
-    private(set) var routeMessage = "Enable LocalDevVPN, then keep Wi-Fi on for discovery."
-    private(set) var applyingRoute = false
 
     struct TransportEvent: Encodable {
         let sequence: UInt64
@@ -277,10 +278,10 @@ final class ProbeModel {
     @ObservationIgnored private var calculatorArmed = false
 
     var hasSession: Bool { session != nil }
-    var canStart: Bool { initialized && !pairing && !connecting && !closing && !hasSession && !applyingRoute && !continuedWork.pending }
+    var canStart: Bool { initialized && !pairing && !connecting && !closing && !hasSession && !continuedWork.pending }
 
     var canStartExtended: Bool {
-        canStart || (initialized && hasSession && !extendedRun && !pairing && !connecting && !closing && !testing && !applyingRoute && !continuedWork.pending && selectedSignature != nil)
+        canStart || (initialized && hasSession && !extendedRun && !pairing && !connecting && !closing && !testing && !continuedWork.pending && selectedSignature != nil)
     }
 
     func startExtended(to device: DeviceSummary) {
@@ -312,14 +313,8 @@ final class ProbeModel {
 
     func prepare() async {
         guard !initialized else { return }
-        routeMode = .localVPN
-        vpnPeer = TunnelConfiguration.standard.deviceAddress
-        await configureClient()
-    }
-
-    private func configureClient() async {
+        guard let route = phoneRoute else { return }
         do {
-            let route = try ConnectionRoute(mode: routeMode, peer: vpnPeer)
             let directory = try FileManager.default.url(for: .applicationSupportDirectory,
                 in: .userDomainMask, appropriateFor: nil, create: true)
             let diagnostics = try DeviceHubDiagnosticsRuntime.live(applicationSupportDirectory: directory)
@@ -339,53 +334,17 @@ final class ProbeModel {
                 diagnostics: diagnostics.recorder, pairingPersistence: persistence)
             devices = try await client!.pairedDevices()
             initialized = true
-            message = "Keep LocalDevVPN enabled. Your saved pairing will be verified through the selected route."
+            message = "Keep Clash Mi connected while Skydive verifies your saved pairing."
             await refreshRouteDiagnostics()
             startDiscovery()
         } catch {
-            message = "Could not prepare the connection. Check the Device IP and bundled runtime."
+            message = "Could not prepare the connection. Check Clash Mi and the device setup."
         }
-    }
-
-    func applyRoute() async {
-        guard !pairing, !connecting, !closing, !hasSession, !applyingRoute else { return }
-        guard (try? ConnectionRoute(mode: routeMode, peer: vpnPeer)) != nil else {
-            routeMessage = "Enter the private IPv4 Device IP from LocalDevVPN, optionally ending in /32."
-            return
-        }
-        applyingRoute = true
-        defer { applyingRoute = false }
-        await availability.stop()
-        client = nil
-        initialized = false
-        discoveryStarts = 0
-        discoverySnapshots = 0
-        transportEvents = []
-        newRun()
-        UserDefaults.standard.set(routeMode.rawValue, forKey: "probe.routeMode")
-        UserDefaults.standard.set(vpnPeer, forKey: "probe.vpnPeer")
-        await configureClient()
     }
 
     func refreshRouteDiagnostics() async {
         guard let routeDiagnostics else { return }
-        let snapshot = await routeDiagnostics.snapshot()
-        // An older client may still finish a verification while a route changes.
-        guard self.routeDiagnostics === routeDiagnostics else { return }
-        routeSnapshot = snapshot
-        if snapshot.verificationSuccesses > 0 {
-            routeMessage = "Pair verification succeeded through this route. Connect to test the next stage."
-        } else if let event = snapshot.events.last, event.outcome == "failed" {
-            routeMessage = "Verification failed: \(event.code ?? "unknown") at \(event.stage ?? "unknown")."
-        } else {
-            switch snapshot.path {
-            case .direct: routeMessage = "Direct Wi-Fi route selected for comparison."
-            case .tunnel: routeMessage = "VPN route detected. Waiting for pair verification…"
-            case .localAddress: routeMessage = "That is an interface address. Use LocalDevVPN’s Device IP, not Tunnel IP."
-            case .otherInterface: routeMessage = "Traffic is not using the VPN. Enable LocalDevVPN and check Device IP."
-            case .unavailable: routeMessage = "Waiting for discovery. Keep Wi-Fi and LocalDevVPN enabled."
-            }
-        }
+        routeSnapshot = await routeDiagnostics.snapshot()
     }
 
     func startPairing() {

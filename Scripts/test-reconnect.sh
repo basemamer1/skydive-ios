@@ -10,8 +10,8 @@ if echo "$calls" | grep -vF 'NativeSessionClient.deviceHubLive(probeScreenshots:
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-# Compile the production coordinator against a deterministic phone and tunnel.
-sed -e '/^import DeviceHub/d' -e '/^import NetworkExtension/d' -e 's/UserDefaults.standard/MockDefaults.shared/g' Examples/CellUseDemo/GlideReconnect.swift > "$tmp/reconnect.swift"
+# Compile the production coordinator against a deterministic phone and external route.
+sed -e '/^import DeviceHub/d' -e 's/UserDefaults.standard/MockDefaults.shared/g' Examples/CellUseDemo/GlideReconnect.swift > "$tmp/reconnect.swift"
 cat > "$tmp/test.swift" <<'SWIFT'
 import Foundation
 @MainActor final class MockDefaults {
@@ -34,10 +34,6 @@ struct Frame {
     }
     var metadata = Metadata()
 }
-@MainActor final class Tunnel {
-    var calls = 0
-    func connect(displayName:String) async throws { calls += 1 }
-}
 @MainActor final class ProbeModel {
     struct Agent { var active = false }
     var agentRun:Agent?
@@ -45,14 +41,14 @@ struct Frame {
     var hasSession = false, pairing = false, connecting = false, closing = false
     var initialized = false, backgrounded = false, canStart = true, discoveryActive = false
     var phoneReady:Bool { hasSession && latestFrame?.metadata.orientation == .portrait }
-    let localConnection = Tunnel()
+    var hasLoopbackRoute = true, discoveries = 0
     var devices = [DeviceSummary(id:.init(rawValue:"one"))]
     var opened:String?
     var fail = false
     var stops = 0
     func stop() async { stops += 1; discoveryActive = false; hasSession = false; latestFrame = nil }
     func prepare() async { initialized = true }
-    func startDiscovery() { discoveryActive = true }
+    func startDiscovery() { discoveries += 1; discoveryActive = true }
     func connect(to device:DeviceSummary) {
         opened = device.id.rawValue
         if !fail { hasSession = true; latestFrame = Frame() }
@@ -61,18 +57,25 @@ struct Frame {
 @main struct Test {
     @MainActor static func main() async throws {
         let model = ProbeModel()
+        model.hasLoopbackRoute = false
+        do { try await model.restorePhone(); fatalError() } catch GlideReconnectError.tunnel {}
+        precondition(!model.initialized && model.discoveries == 0 && model.opened == nil)
+        model.hasLoopbackRoute = true
         try await model.restorePhone()
         precondition(model.opened == "one" && model.readyToStream)
         try await model.restorePhone()
-        precondition(model.localConnection.calls == 1)
+        precondition(model.discoveries == 1)
+        model.hasLoopbackRoute = false
+        do { try await model.restorePhone(); fatalError() } catch GlideReconnectError.tunnel {}
+        model.hasLoopbackRoute = true
         model.latestFrame = nil
         Task { @MainActor in model.latestFrame = Frame() }
         try await model.restorePhone()
-        precondition(model.localConnection.calls == 1)
+        precondition(model.discoveries == 1)
         model.latestFrame?.metadata.receivedAt = .distantPast
         model.devices.insert(.init(id:.init(rawValue:"two")),at:0)
         try await model.restorePhone()
-        precondition(model.localConnection.calls == 2 && model.opened == "one")
+        precondition(model.discoveries == 2 && model.opened == "one")
         await model.stop()
         model.opened = nil
         model.devices.removeLast()

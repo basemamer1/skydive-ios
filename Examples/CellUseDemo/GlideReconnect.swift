@@ -1,7 +1,6 @@
 import Foundation
 import DeviceHubCore
 import DeviceHubMedia
-import NetworkExtension
 
 enum GlideReconnectError: Error {
     case tunnel, unavailable, choose, pairing, network, portrait, busy
@@ -16,6 +15,7 @@ enum GlideReconnectError: Error {
     // Called only following an explicit Start. Never start pairing here.
     func restorePhone() async throws {
         try Task.checkCancellation()
+        guard hasLoopbackRoute else { throw GlideReconnectError.tunnel }
         if readyToStream { return }
         guard agentRun?.active != true, !pairing else { throw GlideReconnectError.busy }
         // Allow a returning foreground session to deliver its next frame.
@@ -26,9 +26,6 @@ enum GlideReconnectError: Error {
         guard !closing else { throw GlideReconnectError.busy }
         // Stop already closed the transport. Keep the idle paired client.
         if hasSession || connecting || discoveryActive { await stop() }
-        try Task.checkCancellation()
-        do { try await localConnection.connect(displayName:"Skydive") }
-        catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
         try Task.checkCancellation()
         await prepare()
         try Task.checkCancellation()
@@ -58,6 +55,7 @@ enum GlideReconnectError: Error {
     }
 
     func waitForPhone(_ selected: DeviceSummary) async throws {
+        guard hasLoopbackRoute else { throw GlideReconnectError.tunnel }
         let deadline = ContinuousClock.now.advanced(by:.seconds(25))
         var requested = false
         while ContinuousClock.now < deadline {

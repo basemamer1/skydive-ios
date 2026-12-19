@@ -31,3 +31,4 @@ echo 'For installation, open CellUseDemo.xcodeproj and select your signing team 
 # investigated on the phone. Failure still fails this script and the CI job.
 swift test
 swift test --package-path Runtime
+bash Scripts/test-reconnect.sh
