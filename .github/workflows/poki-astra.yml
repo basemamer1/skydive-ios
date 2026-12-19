@@ -1,0 +1,230 @@
+# Save this one file at .github/workflows/poki-astra.yml in a GitHub repository you control.
+# On the default branch, open Actions, select Poki iOS with optional GPT-6.3, then Run workflow.
+# Private builds can consume your account's included macOS minutes and incur charges.
+# Only this temporary runner receives the public Poki sources. No signing secrets required.
+# Download Poki in the completed run and unzip it. Sign the .ipa on your own iPhone.
+# This separate test app needs an available sideloading slot. The original Poki stays installed.
+# In Providers, choose ChatGPT then Chat and tick 6.3 Astra. Select it in In Use / Chat.
+# The list is local. The service may deny access. In that case select 6.2 in the app.
+# The included Xcode tests are in PokiTests/ModelListsTests. This job compiles the release
+# and checks the package. It does not run simulator tests or sign in to a model provider.
+# Source and license: https://github.com/JosssphZhou/poki/tree/app-0.5.5
+name: Poki iOS with optional GPT-6.3
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev/poki-astra-63]
+    paths: [.github/workflows/poki-astra.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      POKI_REF: b15a8a7aa99a8d9be36ab001761ead198f0cd0da
+    steps:
+      - name: Fetch Poki 0.5.5 only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: JosssphZhou/poki
+          ref: ${{ env.POKI_REF }}
+          persist-credentials: false
+
+      - name: Add optional Astra 6.3 and a separate app identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$POKI_REF"
+          cat > "$RUNNER_TEMP/poki-astra.patch" <<'POKI_CHANGES'
+          diff --git a/native/ios-app/Poki/Chat/ModelCatalog.swift b/native/ios-app/Poki/Chat/ModelCatalog.swift
+          index 7bcdf11..b13fd1b 100644
+          --- a/native/ios-app/Poki/Chat/ModelCatalog.swift
+          +++ b/native/ios-app/Poki/Chat/ModelCatalog.swift
+          @@ -1,2 +1,3 @@
+          +// Modified 2026-12-19 for the unofficial Poki build. Adds the GPT-6.3 setup.
+           import Foundation
+           import PiSwiftAI
+          @@ -671,4 +672,7 @@ enum BundledModelSetups {
+                   // GPT-6.2 Sol keeps GPT-6.1 Sol's prices and windows.
+                   "gpt-6.2-sol": Setup(template: "gpt-6.1-sol", name: "GPT-6.2 Sol", onGateways: true),
+          +        // Preserve the signed-in provider's image, reasoning and Responses settings.
+          +        // apply() replaces the ID passed to the service. No requests fall back to 6.2.
+          +        "gpt-6.3-astra": Setup(template: "gpt-6.2-astra", name: "GPT-6.3 Astra"),
+                   "gpt-6.2-astra": Setup(
+                       template: "gpt-6.1-sol", name: "GPT-6.2 Astra",
+          diff --git a/native/ios-app/Poki/Chat/ModelKeys.swift b/native/ios-app/Poki/Chat/ModelKeys.swift
+          index 6e587e1..667287a 100644
+          --- a/native/ios-app/Poki/Chat/ModelKeys.swift
+          +++ b/native/ios-app/Poki/Chat/ModelKeys.swift
+          @@ -1,2 +1,3 @@
+          +// Modified 2026-12-19 for the unofficial Poki build. Adds an opt-in ChatGPT model.
+           import Foundation
+           import PiSwiftAI
+          @@ -102,4 +103,6 @@ enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
+                       ChatModelChoice(id: "gpt-6.2-sol", name: "ChatGPT GPT-6.2 Sol"),
+                       ChatModelChoice(id: "gpt-6.2-astra", name: "ChatGPT GPT-6.2 Astra"),
+          +            // Listed locally for testing. The signed-in account still needs access.
+          +            ChatModelChoice(id: "gpt-6.3-astra", name: "ChatGPT GPT-6.3 Astra"),
+                       ChatModelChoice(id: "gpt-6.1-sol", name: "ChatGPT GPT-6.1 Sol"),
+                   ]
+          diff --git a/native/ios-app/PokiTests/ModelListsTests.swift b/native/ios-app/PokiTests/ModelListsTests.swift
+          index 002f83d..f4aee57 100644
+          --- a/native/ios-app/PokiTests/ModelListsTests.swift
+          +++ b/native/ios-app/PokiTests/ModelListsTests.swift
+          @@ -1,2 +1,3 @@
+          +// Modified 2026-12-19 for the unofficial Poki build. Tests selection and routing.
+           import Foundation
+           import PiSwiftAI
+          @@ -30,4 +31,33 @@ final class ModelListsTests: XCTestCase {
+               }
+
+          +    func testAstra63CanBeChosenWhenDiscoveryOmitsIt() throws {
+          +        let id = "gpt-6.3-astra"
+          +        let old = "gpt-6.2-astra"
+          +        ModelCatalog.set(old, on: true, for: .chatgpt, notify: false, storage: storage)
+          +        ModelKeys.choose(.chatgpt, model: old, in: storage)
+          +        storage.defaults.set([old], forKey: "models.listed.chatgpt")
+          +        let offered = ModelCatalog.all(.chatgpt, storage: storage)
+          +        XCTAssertEqual(offered.first { $0.id == id }?.shortName, "6.3 Astra")
+          +        XCTAssertFalse(ModelCatalog.available(.chatgpt, storage: storage).contains { $0.id == id })
+          +        ModelCatalog.set(id, on: true, for: .chatgpt, notify: false, storage: storage)
+          +        XCTAssertEqual(ModelKeys.selectedModel(in: storage), old)
+          +        ModelKeys.choose(.chatgpt, model: id, in: storage)
+          +        XCTAssertEqual(ModelKeys.selectedModel(in: storage), id)
+          +        storage.defaults.set([old, id], forKey: "models.listed.chatgpt")
+          +        XCTAssertEqual(ModelCatalog.available(.chatgpt, storage: storage).filter { $0.id == id }.count, 1)
+          +        ModelKeys.choose(.chatgpt, model: old, in: storage)
+          +        XCTAssertEqual(ModelKeys.selectedModel(in: storage), old)
+          +    }
+          +
+          +    func testAstra63UsesItsOwnIDAndCodexTransport() throws {
+          +        let id = "gpt-6.3-astra"
+          +        let model = try XCTUnwrap(ModelProvider.knownModel(provider: "openai-codex", id: id))
+          +        XCTAssertEqual(model.id, id)
+          +        XCTAssertEqual(model.api, .openAICodexResponses)
+          +        XCTAssertTrue(model.reasoning)
+          +        XCTAssertTrue(model.input.contains(.image))
+          +        XCTAssertFalse((model.thinkingLevelMap ?? [:]).values.contains { $0 == "none" })
+          +    }
+          +
+               func testPiSwiftsCatalogListsGPT62() {
+                   // PiSwift v1.6.0 catalogues GPT-6.2, so the bundled setups only cover gateways and custom ids.
+          diff --git a/native/ios-app/project-base.yml b/native/ios-app/project-base.yml
+          index 26126e8..70b3ab1 100644
+          --- a/native/ios-app/project-base.yml
+          +++ b/native/ios-app/project-base.yml
+          @@ -1,2 +1,3 @@
+          +# Modified 2026-12-19 for a separate installation with the original Poki display name.
+           # Shared app and widget configuration for the local-VPN and external-connection builds.
+           name: Poki
+          @@ -29,6 +30,6 @@ packages:
+           settings:
+             base:
+          -    POKI_BUNDLE_ID: nz.zheha.poki
+          -    POKI_APP_GROUP: group.nz.zheha.poki
+          +    POKI_BUNDLE_ID: nz.zheha.poki.astratest
+          +    POKI_APP_GROUP: group.nz.zheha.poki.astratest
+               POKI_DISPLAY_NAME: Poki
+               MARKETING_VERSION: "0.1.0"
+          @@ -97,6 +98,6 @@ targets:
+                   NSLocationAlwaysAndWhenInUseUsageDescription: Poki keeps running in the background while it is on, so agents can reach this iPhone. Poki does not record or send your location.
+                   CFBundleURLTypes:
+          -          - CFBundleURLName: nz.zheha.poki
+          -            CFBundleURLSchemes: [poki]
+          +          - CFBundleURLName: nz.zheha.poki.astratest
+          +            CFBundleURLSchemes: [pokiastratest]
+                   NSLocalNetworkUsageDescription: Poki connects to this iPhone's own developer services to pair with it and to run the automation, and to the voice bridge on your Mac.
+                   NSFaceIDUsageDescription: Poki uses Face ID to unlock Screen History, so only you can open it.
+          POKI_CHANGES
+          git apply --check "$RUNNER_TEMP/poki-astra.patch"
+          git apply --index "$RUNNER_TEMP/poki-astra.patch"
+          python3 - <<'PY'
+          # Keep Poki's local links in this installation, including Live Activities.
+          from pathlib import Path
+          import re
+          root = Path("native/ios-app")
+          for section in ("Poki", "Shared", "PokiWidgets", "PokiTests", "PokiUITests"):
+              for path in (root / section).rglob("*.swift"):
+                  source = path.read_text(encoding="utf-8")
+                  revised = source.replace("poki://", "pokiastratest://")
+                  revised = re.sub(r'(\.scheme(?:\?\.lowercased\(\))?\s*(?:==|!=|=)\s*)"poki"', r'\1"pokiastratest"', revised)
+                  if revised != source:
+                      note = "// Modified 2026-12-19 for Poki app links.\n"
+                      path.write_text(note + revised, encoding="utf-8")
+          chat = root / "Poki/Chat"
+          keys = (chat / "ModelKeys.swift").read_text()
+          catalog = (chat / "ModelCatalog.swift").read_text()
+          account = keys.split("case .chatgpt: [", 1)[1].split("]", 1)[0]
+          assert account.count('"gpt-6.3-astra"') == 1
+          assert '"gpt-6.2-astra"' in account
+          assert '"gpt-6.2-sol"' in account
+          assert '"gpt-6.3-astra": Setup(template: "gpt-6.2-astra", name: "GPT-6.3 Astra")' in catalog
+          assert '"gpt-6.3-astra"' not in catalog.split('static func all(',1)[0]
+          assert "pokiastratest://chat" in (root / "Shared/ActivityFace.swift").read_text()
+          assert 'url.scheme == "pokiastratest"' in (root / "Poki/App/PokiApp.swift").read_text()
+          assert 'static let callbackScheme = "poki-chatgpt"' in (chat / "ChatGPTLogin.swift").read_text()
+          print("Verified opt-in model, existing choices, app links and sign-in callback.")
+          PY
+          git add -u -- native/ios-app
+          git diff --cached --check
+          git diff --cached --stat
+          # Include the exact patched source tree, build scripts and license in the download.
+          mkdir -p result
+          git archive --prefix=Poki-Astra/ --format=tar "$(git write-tree)" | gzip -1 > result/Poki-Astra-source.tar.gz
+          git diff --cached > result/poki-astra.patch
+          cp LICENSE result/
+
+      - name: Use Poki's pinned Xcode and build its external VPN edition
+        uses: ./.github/actions/build-ipa
+        with:
+          version: '0.5.5'
+          build: '3048'
+          editions: external
+
+      - name: Check packaging and model ID in the compiled app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p install
+          mv out/Poki-external-unsigned.ipa install/Poki.ipa
+          cp out/Poki-signing.zip result/
+          python3 - <<'PY'
+          import pathlib, plistlib, zipfile
+          root = "Payload/Poki.app/"
+          widgets = root + "PlugIns/PokiWidgets.appex/"
+          with zipfile.ZipFile(next(pathlib.Path("install").glob("*.ipa"))) as pkg:
+              assert pkg.testzip() is None
+              app = plistlib.loads(pkg.read(root + "Info.plist"))
+              widget = plistlib.loads(pkg.read(widgets + "Info.plist"))
+              assert app["CFBundleIdentifier"] == "nz.zheha.poki.astratest"
+              assert app["CFBundleDisplayName"] == widget["CFBundleDisplayName"] == "Poki"
+              assert app["CFBundleName"] == "Poki"
+              assert widget["CFBundleIdentifier"] == app["CFBundleIdentifier"] + ".widgets"
+              assert widget["PokiAppGroup"] == app["PokiAppGroup"] == "group.nz.zheha.poki.astratest"
+              assert not any("PokiTunnel.appex/" in p for p in pkg.namelist())
+              binary = pkg.read(root + app["CFBundleExecutable"])
+              # Swift can encode short model IDs directly in machine instructions.
+              for version in [b"6.2", b"6.3"]:
+                  assert b"ChatGPT GPT-" + version + b" Astra" in binary
+              print("Verified Poki, widget, external edition and both Astra labels.")
+          PY
+          (cd install && shasum -a 256 Poki.ipa | tee ../result/SHA256SUMS)
+      - name: Save corresponding source and signing information
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Poki-source
+          path: result/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save unsigned Poki.ipa
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Poki
+          path: install/Poki.ipa
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
