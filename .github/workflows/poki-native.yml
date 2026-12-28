@@ -1,0 +1,487 @@
+# Custom Poki test build for iOS 27, AGPL-3.0-only.
+# Both source revisions are pinned. The second checkout supplies the native transport.
+# The resulting app is unsigned. No account data, keys or provisioning profiles belong here.
+name: Poki 0.5.5 with optional native phone control
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev/poki-native-63]
+    paths: [.github/workflows/poki-native.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      POKI_REF: b15a8a7aa99a8d9be36ab001761ead198f0cd0da
+    steps:
+      - name: Fetch Poki 0.5.5 only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: JosssphZhou/poki
+          ref: ${{ env.POKI_REF }}
+          persist-credentials: false
+
+      - name: Fetch the original native transport
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: JosssphZhou/poki
+          ref: aad24605237f0f4a39c6d572addb413c5774de2d
+          persist-credentials: false
+
+          path: paired-upstream
+          sparse-checkout: |
+            native/launcher
+            native/bridge/src
+            native/ios-app/Poki/Runtime
+      - name: Add optional Astra 6.3 and a separate app identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$POKI_REF"
+          cat > "$RUNNER_TEMP/poki-native.patch" <<'POKI_CHANGES'
+          diff --git a/native/ios-app/Poki/Chat/ModelCatalog.swift b/native/ios-app/Poki/Chat/ModelCatalog.swift
+          index 7bcdf11..b13fd1b 100644
+          --- a/native/ios-app/Poki/Chat/ModelCatalog.swift
+          +++ b/native/ios-app/Poki/Chat/ModelCatalog.swift
+          @@ -1,2 +1,3 @@
+          +// Modified 2026-12-19 for the unofficial Poki build. Adds the GPT-6.3 setup.
+           import Foundation
+           import PiSwiftAI
+          @@ -671,4 +672,7 @@ enum BundledModelSetups {
+                   // GPT-6.2 Sol keeps GPT-6.1 Sol's prices and windows.
+                   "gpt-6.2-sol": Setup(template: "gpt-6.1-sol", name: "GPT-6.2 Sol", onGateways: true),
+          +        // Preserve the signed-in provider's image, reasoning and Responses settings.
+          +        // apply() replaces the ID passed to the service. No requests fall back to 6.2.
+          +        "gpt-6.3-astra": Setup(template: "gpt-6.2-astra", name: "GPT-6.3 Astra"),
+                   "gpt-6.2-astra": Setup(
+                       template: "gpt-6.1-sol", name: "GPT-6.2 Astra",
+          diff --git a/native/ios-app/Poki/Chat/ModelKeys.swift b/native/ios-app/Poki/Chat/ModelKeys.swift
+          index 6e587e1..667287a 100644
+          --- a/native/ios-app/Poki/Chat/ModelKeys.swift
+          +++ b/native/ios-app/Poki/Chat/ModelKeys.swift
+          @@ -1,2 +1,3 @@
+          +// Modified 2026-12-19 for the unofficial Poki build. Adds an opt-in ChatGPT model.
+           import Foundation
+           import PiSwiftAI
+          @@ -102,4 +103,6 @@ enum ModelProvider: String, CaseIterable, Identifiable, Sendable {
+                       ChatModelChoice(id: "gpt-6.2-sol", name: "ChatGPT GPT-6.2 Sol"),
+                       ChatModelChoice(id: "gpt-6.2-astra", name: "ChatGPT GPT-6.2 Astra"),
+          +            // Listed locally for testing. The signed-in account still needs access.
+          +            ChatModelChoice(id: "gpt-6.3-astra", name: "ChatGPT GPT-6.3 Astra"),
+                       ChatModelChoice(id: "gpt-6.1-sol", name: "ChatGPT GPT-6.1 Sol"),
+                   ]
+          diff --git a/native/ios-app/PokiTests/ModelListsTests.swift b/native/ios-app/PokiTests/ModelListsTests.swift
+          index 002f83d..f4aee57 100644
+          --- a/native/ios-app/PokiTests/ModelListsTests.swift
+          +++ b/native/ios-app/PokiTests/ModelListsTests.swift
+          @@ -1,2 +1,3 @@
+          +// Modified 2026-12-19 for the unofficial Poki build. Tests selection and routing.
+           import Foundation
+           import PiSwiftAI
+          @@ -30,4 +31,33 @@ final class ModelListsTests: XCTestCase {
+               }
+
+          +    func testAstra63CanBeChosenWhenDiscoveryOmitsIt() throws {
+          +        let id = "gpt-6.3-astra"
+          +        let old = "gpt-6.2-astra"
+          +        ModelCatalog.set(old, on: true, for: .chatgpt, notify: false, storage: storage)
+          +        ModelKeys.choose(.chatgpt, model: old, in: storage)
+          +        storage.defaults.set([old], forKey: "models.listed.chatgpt")
+          +        let offered = ModelCatalog.all(.chatgpt, storage: storage)
+          +        XCTAssertEqual(offered.first { $0.id == id }?.shortName, "6.3 Astra")
+          +        XCTAssertFalse(ModelCatalog.available(.chatgpt, storage: storage).contains { $0.id == id })
+          +        ModelCatalog.set(id, on: true, for: .chatgpt, notify: false, storage: storage)
+          +        XCTAssertEqual(ModelKeys.selectedModel(in: storage), old)
+          +        ModelKeys.choose(.chatgpt, model: id, in: storage)
+          +        XCTAssertEqual(ModelKeys.selectedModel(in: storage), id)
+          +        storage.defaults.set([old, id], forKey: "models.listed.chatgpt")
+          +        XCTAssertEqual(ModelCatalog.available(.chatgpt, storage: storage).filter { $0.id == id }.count, 1)
+          +        ModelKeys.choose(.chatgpt, model: old, in: storage)
+          +        XCTAssertEqual(ModelKeys.selectedModel(in: storage), old)
+          +    }
+          +
+          +    func testAstra63UsesItsOwnIDAndCodexTransport() throws {
+          +        let id = "gpt-6.3-astra"
+          +        let model = try XCTUnwrap(ModelProvider.knownModel(provider: "openai-codex", id: id))
+          +        XCTAssertEqual(model.id, id)
+          +        XCTAssertEqual(model.api, .openAICodexResponses)
+          +        XCTAssertTrue(model.reasoning)
+          +        XCTAssertTrue(model.input.contains(.image))
+          +        XCTAssertFalse((model.thinkingLevelMap ?? [:]).values.contains { $0 == "none" })
+          +    }
+          +
+               func testPiSwiftsCatalogListsGPT62() {
+                   // PiSwift v1.6.0 catalogues GPT-6.2, so the bundled setups only cover gateways and custom ids.
+          diff --git a/native/ios-app/project-base.yml b/native/ios-app/project-base.yml
+          index 26126e8..70b3ab1 100644
+          --- a/native/ios-app/project-base.yml
+          +++ b/native/ios-app/project-base.yml
+          @@ -1,2 +1,3 @@
+          +# Modified 2026-12-19 for a separate installation with the original Poki display name.
+           # Shared app and widget configuration for the local-VPN and external-connection builds.
+           name: Poki
+          @@ -29,6 +30,6 @@ packages:
+           settings:
+             base:
+          -    POKI_BUNDLE_ID: nz.zheha.poki
+          -    POKI_APP_GROUP: group.nz.zheha.poki
+          +    POKI_BUNDLE_ID: nz.zheha.poki.astratest
+          +    POKI_APP_GROUP: group.nz.zheha.poki.astratest
+               POKI_DISPLAY_NAME: Poki
+               MARKETING_VERSION: "0.1.0"
+          @@ -97,6 +98,6 @@ targets:
+                   NSLocationAlwaysAndWhenInUseUsageDescription: Poki keeps running in the background while it is on, so agents can reach this iPhone. Poki does not record or send your location.
+                   CFBundleURLTypes:
+          -          - CFBundleURLName: nz.zheha.poki
+          -            CFBundleURLSchemes: [poki]
+          +          - CFBundleURLName: nz.zheha.poki.astratest
+          +            CFBundleURLSchemes: [pokiastratest]
+                   NSLocalNetworkUsageDescription: Poki connects to this iPhone's own developer services to pair with it and to run the automation, and to the voice bridge on your Mac.
+                   NSFaceIDUsageDescription: Poki uses Face ID to unlock Screen History, so only you can open it.
+          POKI_CHANGES
+          git apply --check "$RUNNER_TEMP/poki-native.patch"
+          git apply --index "$RUNNER_TEMP/poki-native.patch"
+          python3 - <<'PY'
+          # Keep Poki's local links in this installation, including Live Activities.
+          from pathlib import Path
+          import re
+          root = Path("native/ios-app")
+          for section in ("Poki", "Shared", "PokiWidgets", "PokiTests", "PokiUITests"):
+              for path in (root / section).rglob("*.swift"):
+                  source = path.read_text(encoding="utf-8")
+                  revised = source.replace("poki://", "pokiastratest://")
+                  revised = re.sub(r'(\.scheme(?:\?\.lowercased\(\))?\s*(?:==|!=|=)\s*)"poki"', r'\1"pokiastratest"', revised)
+                  if revised != source:
+                      note = "// Modified 2026-12-19 for Poki app links.\n"
+                      path.write_text(note + revised, encoding="utf-8")
+          chat = root / "Poki/Chat"
+          keys = (chat / "ModelKeys.swift").read_text()
+          catalog = (chat / "ModelCatalog.swift").read_text()
+          account = keys.split("case .chatgpt: [", 1)[1].split("]", 1)[0]
+          assert account.count('"gpt-6.3-astra"') == 1
+          assert '"gpt-6.2-astra"' in account
+          assert '"gpt-6.2-sol"' in account
+          assert '"gpt-6.3-astra": Setup(template: "gpt-6.2-astra", name: "GPT-6.3 Astra")' in catalog
+          assert '"gpt-6.3-astra"' not in catalog.split('static func all(',1)[0]
+          assert "pokiastratest://chat" in (root / "Shared/ActivityFace.swift").read_text()
+          assert 'url.scheme == "pokiastratest"' in (root / "Poki/App/PokiApp.swift").read_text()
+          assert 'static let callbackScheme = "poki-chatgpt"' in (chat / "ChatGPTLogin.swift").read_text()
+          print("Verified opt-in model, existing choices, app links and sign-in callback.")
+          PY
+          test "$(git -C paired-upstream rev-parse HEAD)" = "aad24605237f0f4a39c6d572addb413c5774de2d"
+          python3 - paired-upstream <<'POKI_PORT'
+          """Experimental, owner-selected control mode for Poki 0.5.5.
+          This branch uses Poki's paired device transport with its standard approvals and Live Activity.
+          Upstream native service source is pinned in the workflow. Modified 2026-12-28. AGPL-3.0-only.
+          """
+          from pathlib import Path
+          import os, sys, shutil, re, json
+
+          old = Path(sys.argv[1]).resolve()
+          ios = Path("native/ios-app/Poki")
+          launcher = Path("native/launcher")
+          rust = launcher / "src"
+          note = "// Adapted for Poki 0.5.5, 2026-12-28. Owner-selected Native Phone Control. AGPL-3.0-only.\n"
+          def replace(s, left, right, n=1):
+              assert s.count(left) == n, (left[:75], n, s.count(left))
+              return s.replace(left,right)
+          def span(s,a,b):
+              i = s.index(a)
+              return s[i:s.index(b,i)]
+          def marked(path, text):
+              path.write_text(note+text)
+
+          # Use the older control adapter with the current app's launcher, pairing, VPN and developer image code.
+          # Use an isolated copy of its tree parser. Senses still uses the newer parser.
+          paired = rust/"paired"
+          paired.mkdir(exist_ok=True)
+          for f in ("apps.rs","ax.rs","ax_direct.rs","gesture.rs","pasteboard.rs","stream.rs","traits.json","roles.json"):
+              src = old/"native/bridge/src"/f
+              dest = paired/f
+              if f=="pasteboard.rs":
+                  marked(dest, src.read_text().replace("super::ax::","super::paired_ax::").replace("crate::ax::","crate::paired_ax::"))
+              else:
+                  shutil.copyfile(src,dest)
+          source = (old/rust/"native_services.rs").read_text()
+          source = replace(source,"Result, apps, ax,","Result, apps, paired_ax as ax,")
+          # This on-device adapter has only the local, paired iPhone. No USB remote targets.
+          source = source.replace(span(source,'        #[cfg(target_os = "macos")]\n        if let Some(udid)', '        let path = config.pairing_file'),"")
+          marked(rust/"native_services.rs",source)
+          prev=(old/rust/"lib.rs").read_text()
+          mods=span(prev,"// The desktop bridge","use serde_json::Value;").replace("../../bridge/src/","paired/").replace("mod ax;","mod paired_ax;")
+          types=span(prev,"type Result<T>","pub use supervisor::")
+          client=span(prev,"/// A persistent experimental native-services worker.","/// Makes a launcher")
+          s=(rust/"lib.rs").read_text()
+          s=replace(s,"pub mod history;","pub mod history;\nmod native_services;\n"+mods)
+          s=replace(s,"pub use supervisor::",types+"pub use supervisor::")
+          s=replace(s,"/// Makes a launcher",client+"/// Makes a launcher")
+          marked(rust/"lib.rs",s)
+          header=launcher/"include/poki_launcher.h"
+          api='\n'.join(l for l in (old/header).read_text().splitlines() if 'PokiNativeClient' in l)
+          assert len(api.splitlines())==4
+          marked(header,replace(header.read_text(),'// config_json: {"device_address":',api+'\n\n// config_json: {"device_address":'))
+          cargo=launcher/"Cargo.toml"
+          deps=replace(cargo.read_text(),'"core_device_proxy",','"core_device", "display_stream", "springboardservices", "core_device_proxy",')
+          deps=replace(deps,'base64 = "0.22"','base64 = "0.22"\nfutures-util = "0.3"\nuuid = { version = "1.16", features = ["v4"] }')
+          cargo.write_text(deps)
+          lock=launcher/"Cargo.lock"
+          s=lock.read_text()
+          for pkg, names in [('idevice',('flate2','web-time')),('poki-launcher',('futures-util','uuid'))]:
+              start=s.index('name = "'+pkg+'"\n')
+              x=s.index('dependencies = [\n',start)+len('dependencies = [\n')
+              y=s.index(']\n',x)
+              items=s[x:y].splitlines()
+              s=s[:x]+''.join(t+'\n' for t in sorted(set(items+[' "'+n+'",' for n in names])))+s[y:]
+          lock.write_text(s)
+
+          # Keep the existing safety checks of PokiCore. Dispatch through paired services only on explicit
+          # opt-in and only while a matching Stop control is live. Keep the 0.5.5 runner for normal operation.
+          path=ios/"Runtime/NativeServicesWDA.swift"
+          s=(old/path).read_text()
+          s=replace(s,'UserDefaults.standard.object(forKey: NativeServicesWDA.inputWithoutScreenSharingKey) as? Bool ?? true','false')
+          s=replace(s,span(s,'    /// Testing Options: touches and keys','    /// Drops all paired tunnels'),'''    private let permitted: @Sendable () async -> Bool
+              init(screen: CGSize, permitted: @escaping @Sendable () async -> Bool) {
+                  self.screen = screen
+                  self.permitted = permitted
+              }
+
+          ''')
+          s=replace(s,span(s,'    /// Testing Options: the tunnels','    func send(method:'),'')
+          s=replace(s,'        if ownsInput, path != "/poki/keyboard/release" { holdKeyboard() }\n','')
+          s=replace(s,'        let input = body.flatMap', '''        guard !PhoneOperationCancellation.stopped, await permitted() else {
+                      throw TransportError.other("Poki stopped. Open Poki and check the Live Activity before trying again.")
+                  }
+                  if ownsInput { queue.sync { cachedTree = nil } }
+                  let input = body.flatMap''')
+          s=replace(s,span(s,'            // Only the owner', '            return (500,'),'''            let code = "unknown error"
+          ''')
+          s=replace(s,span(s,'            if body?["keyboard"]','            for request in requests'),'''            guard Self.hidCanType(text) else {
+                          throw Self.failure("Please type the non-English text yourself. Native Phone Control uses US key presses only.")
+                      }
+                      let requests = Self.typingRequests(text, frequency: body?["frequency"]?.int)
+          ''')
+          s=replace(s,'            await releaseKeyboard()\n','')
+          s=replace(s,span(s,'        case "POST /wda/getPasteboard":','        default: throw Self.failure'),'''        case "POST /wda/getPasteboard", "POST /wda/setPasteboard":
+                      throw Self.failure("Native Phone Control does not use the clipboard.")
+          ''')
+          s=replace(s,span(s,"    /// One whole text through Poki's keyboard.","    private func callPoint"),'')
+          s=replace(s,'    /// Keep edit keys as keystrokes, including those embedded in Unicode text.', '    /// Preserve real editing keys. Clipboard fallback and automatic paste consent are disabled.')
+          s=replace(s,span(s,'        if hidCanType(text) { return [keys(text)] }','    private static func hidCanType'),'''        return hidCanType(text) ? [keys(text)] : []
+              }
+
+          ''')
+          assert not any(k in s for k in ('PokiKeyboardTyping','KeyboardLink','NativeIME','typeThroughKeyboard','holdKeyboard()'))
+          marked(path,s)
+
+          controller=r'''import Foundation
+          import PokiCore
+          import UIKit
+
+          /// Explicit on-device choice. Do not copy native status into any XCTest permission records.
+          /// One transport per session. A closed generation cannot send queued work on the next session.
+          final class NativePhoneControl: InProcessAutomation, HTTPTransport, @unchecked Sendable {
+              static let preference = "poki.enablePairedControl.v1"
+              static let selected: Bool = {
+                  guard #available(iOS 27, *) else { return false }
+                  return UserDefaults.standard.bool(forKey: preference) && AutomationPath.current == .inProcess
+              }()
+
+              private let lock = NSLock()
+              private var generation = 0
+              private var current: NativeServicesWDA?
+              private let screen: CGSize
+              private let showingStop: @MainActor @Sendable () -> Bool
+
+              init(screen: CGSize, showingStop: @escaping @MainActor @Sendable () -> Bool) {
+                  self.screen = screen
+                  self.showingStop = showingStop
+              }
+
+              private func allowed(_ token: Int) async -> Bool {
+                  guard !PhoneOperationCancellation.stopped, UserDefaults.standard.bool(forKey: Self.preference),
+                        await showingStop() else { return false }
+                  return lock.withLock { generation == token && current != nil }
+              }
+
+              func prepare() -> [String: Any] {
+                  guard FileManager.default.fileExists(atPath: AppFiles.pairingFile.path) else {
+                      return ["ok": false, "code": "pairing", "detail": "Complete pairing in Poki first."]
+                  }
+                  return lock.withLock {
+                      let reused = current != nil
+                      if !reused {
+                          generation &+= 1
+                          let token = generation
+                          current = NativeServicesWDA(screen: screen) { [weak self] in
+                              guard let self else { return false }
+                              return await self.allowed(token)
+                          }
+                      }
+                      return ["ok": true, "generation": generation, "reused": reused]
+                  }
+              }
+
+              func close() -> [String: Any] {
+                  let retired = lock.withLock { () -> NativeServicesWDA? in
+                      defer { current = nil }
+                      return current
+                  }
+                  if let retired { Task.detached { await retired.reset() } }
+                  return ["closed": retired != nil]
+              }
+
+              func pauseAutomation() -> [String: Any] { close() }
+              func prepareForUnlock() -> Bool { false }
+
+              func send(method: String, url: URL, body: Data?, timeout: Double) async throws -> (status: Int, body: Data) {
+                  let (adapter, epoch) = lock.withLock { (current, generation) }
+                  guard let adapter, await allowed(epoch) else {
+                      throw TransportError.other("Start a task in Poki with Live Activities enabled. Native Phone Control requires a visible Stop control.")
+                  }
+                  let components = url.path.split(separator: "/")
+                  let session = "paired-\(epoch)"
+                  if components.first == "session", components.count >= 2, String(components[1]) != session {
+                      return (404, (["value": ["error": "invalid session id", "message": "Poki ended this task."]] as JSON).data())
+                  }
+                  if method == "POST", components == ["session"] {
+                      return (200, (["value": ["sessionId": .string(session)]] as JSON).data())
+                  }
+                  return try await adapter.send(method: method, url: url, body: body, timeout: timeout)
+              }
+          }
+          '''
+          marked(ios/"Runtime/NativePhoneControl.swift",controller)
+
+          model = ios/"App/AppModel.swift"
+          s=model.read_text()
+          s=replace(s,"    let automationPath = AutomationPath.current","""    let automationPath = AutomationPath.current
+              var nativeControlActive: Bool { automation is NativePhoneControl }""")
+          s=replace(s,"var passcodeExpected: Bool { storage.defaults.double", "var passcodeExpected: Bool { !nativeControlActive && storage.defaults.double")
+          s=replace(s,"        self.automation = automation\n", """        let pairedControl: NativePhoneControl?
+                  if storage == nil, transport == nil, NativePhoneControl.selected {
+                      pairedControl = NativePhoneControl(screen: UIScreen.main.bounds.size) { [weak activity] in
+                          activity?.hasActiveRecordingActivity == true
+                      }
+                  } else {
+                      pairedControl = nil
+                  }
+                  if let pairedControl { self.automation = pairedControl }
+                  else { self.automation = automation }
+          """)
+          s=replace(s,"        let core = LiveCore(host: host, transport: transport ?? (automationPath == .inProcess ? InProcessWDA(openingSessions: inProcessOpens) : URLSessionTransport()), storage: resolvedStorage)", """        let channel: HTTPTransport
+                  if let pairedControl { channel = pairedControl }
+                  else if let transport { channel = transport }
+                  else if automationPath == .inProcess { channel = InProcessWDA(openingSessions: inProcessOpens) }
+                  else { channel = URLSessionTransport() }
+                  let core = LiveCore(host: host, transport: channel, storage: resolvedStorage)""")
+          s=replace(s,"        let capture = Harness.hideLiveActivity","        if nativeControlActive { core.setHostTools(tools); return }\n        let capture = Harness.hideLiveActivity")
+          s=replace(s,"guard UserDefaults.standard.object(forKey: ActivityController.capturePermissionKey) as? Bool ?? true else", "guard !nativeControlActive, (UserDefaults.standard.object(forKey: ActivityController.capturePermissionKey) as? Bool ?? true) else")
+          s=replace(s,"            var result = InProcessWDA.openThroughGate {", """            func makeSession(_ request: () -> [String: Any]) -> [String: Any] {
+                          // Native uses its paired service and its own session. The XCTest path retains
+                          // its existing permission flow and never inherits an authorization from native.
+                          if automation is NativePhoneControl { return request() }
+                          return InProcessWDA.openThroughGate(request)
+                      }
+                      var result = makeSession {""")
+          s=replace(s,"                result = InProcessWDA.openThroughGate {", "                result = makeSession {")
+          s=replace(s,"                    self.automationStarted()\n","                    if !self.nativeControlActive { self.automationStarted() }\n")
+          s=replace(s,"                    if !self.setup.developerMode || !self.setup.uiAutomation {","                    if !self.nativeControlActive, !self.setup.developerMode || !self.setup.uiAutomation {")
+          s=replace(s,"        if automationPath == .inProcess {\n            let native = PKInProcess.shared()", "        if automationPath == .inProcess, !nativeControlActive {\n            let native = PKInProcess.shared()")
+          s=replace(s,"(sessionOn || probeDriven) && automationPath == .inProcess && (probeDriven || PKInProcess.canUseDuoSplitView())","!nativeControlActive && (sessionOn || probeDriven) && automationPath == .inProcess && (probeDriven || PKInProcess.canUseDuoSplitView())")
+          marked(model,s)
+
+          settings=ios/"Chat/PokiDetailsView.swift"
+          s=settings.read_text()
+          s=replace(s,"struct AdvancedSettingsView: View {", """struct AdvancedSettingsView: View {
+              @AppStorage(NativePhoneControl.preference) private var nativeRequested = false""")
+          block=span(s,'            Section {\n                Toggle("Let Poki Hide the Live Activity"', "            // Main's Runner section.")
+          s=replace(s, block, '''            if #available(iOS 27, *), model.automationPath == .inProcess {
+                          Section {
+                              Toggle("Native Phone Control", isOn: $nativeRequested)
+                                  .accessibilityIdentifier("poki.nativeControl")
+                              if nativeRequested != model.nativeControlActive {
+                                  Text("Quit Poki and reopen it to apply this change.").foregroundStyle(.orange)
+                              }
+                          } header: {
+                              Text("Experimental")
+                          } footer: {
+                              Text("Use the paired iPhone services for taps and swipes. Keep Wi-Fi, Loopback and Live Activities on. Hold the Dynamic Island for Stop. Use portrait orientation. Typing supports US keys only.")
+                          }
+                      }
+                      if !model.nativeControlActive && !nativeRequested {
+          ''' + ''.join('    '+l+'\n' for l in block.strip('\n').splitlines()) + '''            }
+
+          ''')
+          marked(settings,s)
+          print("Integrated paired services. Existing PokiCore approvals and the Live Activity are required.")
+          POKI_PORT
+          git add -- native/ios-app/Poki native/launcher
+          git diff --cached --check -- native/ios-app/Poki/Chat native/ios-app/Poki/App
+          git diff --exit-code HEAD -- native/ios/PokiCore native/ios-app/Poki/Activity
+          xcrun swiftc -parse native/ios-app/Poki/Runtime/Native{PhoneControl,ServicesWDA}.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Chat/PokiDetailsView.swift
+          git add -u -- native/ios-app
+          git diff --cached --stat
+          # Include the exact patched source tree, build scripts and license in the download.
+          mkdir -p result
+          git archive --prefix=Poki-Astra/ --format=tar "$(git write-tree)" | gzip -1 > result/Poki-native-source.tar.gz
+          git diff --cached > result/poki-native.patch
+          cp LICENSE result/
+
+      - name: Use Poki's pinned Xcode and build its external VPN edition
+        uses: ./.github/actions/build-ipa
+        with:
+          version: '0.5.5'
+          build: '3049'
+          editions: external
+
+      - name: Check packaging and model ID in the compiled app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p install
+          mv out/Poki-external-unsigned.ipa install/Poki.ipa
+          cp out/Poki-signing.zip result/
+          python3 - <<'PY'
+          import pathlib, plistlib, zipfile
+          root = "Payload/Poki.app/"
+          widgets = root + "PlugIns/PokiWidgets.appex/"
+          with zipfile.ZipFile(next(pathlib.Path("install").glob("*.ipa"))) as pkg:
+              assert pkg.testzip() is None
+              app = plistlib.loads(pkg.read(root + "Info.plist"))
+              widget = plistlib.loads(pkg.read(widgets + "Info.plist"))
+              assert app["CFBundleIdentifier"] == "nz.zheha.poki.astratest"
+              assert app["CFBundleDisplayName"] == widget["CFBundleDisplayName"] == "Poki"
+              assert app["CFBundleName"] == "Poki"
+              assert str(app["CFBundleVersion"]) == "3049"
+              assert widget["CFBundleIdentifier"] == app["CFBundleIdentifier"] + ".widgets"
+              assert widget["PokiAppGroup"] == app["PokiAppGroup"] == "group.nz.zheha.poki.astratest"
+              assert not any("PokiTunnel.appex/" in p for p in pkg.namelist())
+              binary = pkg.read(root + app["CFBundleExecutable"])
+              # Swift can encode short model IDs directly in machine instructions.
+              for version in [b"6.2", b"6.3"]:
+                  assert b"ChatGPT GPT-" + version + b" Astra" in binary
+              assert b"Native Phone Control" in binary
+              assert b"poki.enablePairedControl.v1" in binary
+              print("Verified Poki, native controls, widget, external edition and Astra.")
+          PY
+          (cd install && shasum -a 256 Poki.ipa | tee ../result/SHA256SUMS)
+      - name: Save corresponding source and signing information
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Poki-source
+          path: result/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+      - name: Save unsigned Poki.ipa
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Poki
+          path: install/Poki.ipa
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
