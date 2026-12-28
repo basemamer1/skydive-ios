@@ -8,6 +8,10 @@ on:
     branches: [dev/poki-native-63]
     paths: [.github/workflows/poki-native.yml]
 
+concurrency:
+  group: poki-native-ios-63
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -274,6 +278,10 @@ jobs:
               }
 
           ''')
+          s=replace(s,span(s,"        let distance = hypot(", "        return max(80, Int(distance"),"""        let dx: Double = (body?["toX"]?.double ?? 0) - (body?["fromX"]?.double ?? 0)
+                  let dy: Double = (body?["toY"]?.double ?? 0) - (body?["fromY"]?.double ?? 0)
+                  let distance: Double = hypot(dx, dy)
+          """)
           assert not any(k in s for k in ('PokiKeyboardTyping','KeyboardLink','NativeIME','typeThroughKeyboard','holdKeyboard()'))
           marked(path,s)
 
@@ -392,6 +400,9 @@ jobs:
           s=replace(s,"                    if !self.setup.developerMode || !self.setup.uiAutomation {","                    if !self.nativeControlActive, !self.setup.developerMode || !self.setup.uiAutomation {")
           s=replace(s,"        if automationPath == .inProcess {\n            let native = PKInProcess.shared()", "        if automationPath == .inProcess, !nativeControlActive {\n            let native = PKInProcess.shared()")
           s=replace(s,"(sessionOn || probeDriven) && automationPath == .inProcess && (probeDriven || PKInProcess.canUseDuoSplitView())","!nativeControlActive && (sessionOn || probeDriven) && automationPath == .inProcess && (probeDriven || PKInProcess.canUseDuoSplitView())")
+          s=replace(s,"var supportsAutoUnlock: Bool { Self.automaticUnlockAvailable", "var supportsAutoUnlock: Bool { !nativeControlActive && Self.automaticUnlockAvailable")
+          s=replace(s,"if transport == nil, UIDevice.current.userInterfaceIdiom == .phone {","if pairedControl == nil, transport == nil, UIDevice.current.userInterfaceIdiom == .phone {")
+          s=replace(s,"    private func unlockForLocalTask(timeout: Double, forFastVoice: Bool = false) async -> AutoUnlockOutcome {", "    private func unlockForLocalTask(timeout: Double, forFastVoice: Bool = false) async -> AutoUnlockOutcome {\n        guard !nativeControlActive else { return .skipped }")
           marked(model,s)
 
           settings=ios/"Chat/PokiDetailsView.swift"
@@ -417,6 +428,27 @@ jobs:
 
           ''')
           marked(settings,s)
+          # Maintain the same three languages as Poki's Settings screen.
+          strings=ios.parent/"Shared/Localizable.xcstrings"
+          translations={
+              "Experimental": ("实验性功能","實驗性功能"),
+              "Native Phone Control": ("原生手机控制","原生手機控制"),
+              "Quit Poki and reopen it to apply this change.": ("退出并重新打开 Poki 以应用此更改。","結束並重新打開 Poki 以套用此更改。"),
+              "Use the paired iPhone services for taps and swipes. Keep Wi-Fi, Loopback and Live Activities on. Hold the Dynamic Island for Stop. Use portrait orientation. Typing supports US keys only.": ("使用已配对的 iPhone 服务进行轻点和轻扫。保持 Wi-Fi、回环连接和实时活动开启。长按灵动岛即可看到停止按钮。请竖屏使用。仅支持美式键盘输入。","使用已配對的 iPhone 服務進行點按和滑動。保持 Wi-Fi、回送連線和即時動態開啟。長按動態島即可看到停止按鈕。請直向使用。僅支援美式鍵盤輸入。"),
+          }
+          raw=strings.read_text()
+          catalog=json.loads(raw)["strings"]
+          entries={}
+          for key,(simplified,traditional) in translations.items():
+              assert key in s
+              if key not in catalog:
+                  entries[key]={"localizations":{lang:{"stringUnit":{"state":"translated","value":value}} for lang,value in [("en",key),("zh-Hans",simplified),("zh-Hant",traditional)]}}
+          prefix='  "strings": {\n'
+          extra='\n'.join('  '+line for line in json.dumps(entries,ensure_ascii=False,indent=2).splitlines()[1:-1])
+          if entries:
+              raw=replace(raw,prefix,prefix+extra+',\n')
+              assert set(json.loads(raw)["strings"]) == set(catalog)|set(entries)
+              strings.write_text(raw)
           print("Integrated paired services. Existing PokiCore approvals and the Live Activity are required.")
           POKI_PORT
           git add -- native/ios-app/Poki native/launcher
