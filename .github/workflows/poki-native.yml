@@ -1,7 +1,7 @@
 # Custom Poki test build for iOS 27, AGPL-3.0-only.
 # Both source revisions are pinned. The second checkout supplies the native transport.
 # The resulting app is unsigned. No account data, keys or provisioning profiles belong here.
-name: Poki 0.5.7 with paired phone control
+name: Poki 0.5.7 with paired control and task completion
 on:
   workflow_dispatch:
   push:
@@ -511,6 +511,455 @@ jobs:
           git diff --cached --check -- native/ios-app/Poki/Chat native/ios-app/Poki/App
           git diff --exit-code HEAD -- native/ios/PokiCore native/ios-app/Poki/Activity
           xcrun swiftc -parse native/ios-app/Poki/Runtime/Native{PhoneControl,ServicesWDA}.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Chat/PokiDetailsView.swift
+          # Keep the working paired transport and apply the Live Activity changes separately.
+          git apply - <<'POKI_COMPLETE'
+          diff --git a/native/ios-app/Poki/Activity/ActivityController.swift b/native/ios-app/Poki/Activity/ActivityController.swift
+          index 9ff124a..ff98830 100644
+          --- a/native/ios-app/Poki/Activity/ActivityController.swift
+          +++ b/native/ios-app/Poki/Activity/ActivityController.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-28 for Poki Live Activity completion.
+           // The sending path is ported from two Live Activity managers: the latest-wins coalescing worker, the
+           // ordered operation tail and the update policy from AgentLiveActivityManager.swift in
+           // Clarklevis1995/dsh-mobile (commit ebe19764, DeepSeekHarnessMobile/LiveActivity/), MIT License,
+          @@ -12,6 +13,38 @@ import PokiCore
+           import UIKit
+           import UniformTypeIdentifiers
+
+          +/// A normal end to model output alone cannot override a failed finish_task.
+          +/// Verified quick actions, such as Open Clock, end without a finish_task verdict.
+          +enum ChatCompletion: Equatable {
+          +    case success, unsuccessful, waitingForReply
+          +
+          +    static func resolve(completed: Bool, waiting: Bool, verdict: Bool?, lastCallOK: Bool?) -> Self {
+          +        if waiting { return .waitingForReply }
+          +        guard completed, (verdict ?? lastCallOK) == true else { return .unsuccessful }
+          +        return .success
+          +    }
+          +}
+          +
+          +/// Keep the final ActivityKit update alive if Poki is backgrounded in the target app.
+          +/// Release the system allowance on acknowledgement or expiration, whichever comes first.
+          +@MainActor
+          +private final class OutcomeDelivery {
+          +    private var token: UIBackgroundTaskIdentifier = .invalid
+          +
+          +    init() {
+          +        token = UIApplication.shared.beginBackgroundTask(withName: "Poki task result") { [weak self] in
+          +            Task { @MainActor in self?.end() }
+          +        }
+          +    }
+          +
+          +    func end() {
+          +        guard token != .invalid else { return }
+          +        let current = token
+          +        token = .invalid
+          +        UIApplication.shared.endBackgroundTask(current)
+          +    }
+          +}
+          +
+           /// Runs the one Live Activity: started when a session starts, updated from PokiCore's events, ended
+           /// when the session stops or Poki closes.
+           ///
+          @@ -443,7 +476,7 @@ final class ActivityController {
+                       // What the last run came to belongs to it.
+                       state.result = nil; state.task = nil
+                       AppLog.shared.add("activity", "run started from \(old.phase.rawValue)\(activity == nil ? " with no Live Activity" : "")")
+          -            if state.since == nil { state.since = now }
+          +            if state.since == nil || (old.phase.isRunOutcome && state.since == old.since) { state.since = now }
+                       // The runner's start and the agent's first step are one start.
+                       if !runAnnounced {
+                           runAnnounced = true
+          @@ -605,7 +638,7 @@ final class ActivityController {
+               /// Dynamic Island, so no banner is needed on top of it. `result` is finish_task's summary of a task
+               /// that succeeded. `task` is the request as the owner asked it.
+               @discardableResult
+          -    func finishNow(alert: Bool, result: String? = nil, task: String? = nil) -> Bool {
+          +    func finishNow(alert: Bool, result: String? = nil, task: String? = nil, completion: ChatCompletion = .success) -> Bool {
+                   finishTimer?.cancel()
+                   chatOwnsCompletion = false
+                   guard canFinishRun else {
+          @@ -617,6 +650,13 @@ final class ActivityController {
+                       foldRun(voice: voice)
+                       return false
+                   }
+          +        // canFinishRun already protected any live approval, handoff or question.
+          +        // A follow-up waiting in the chat itself has no active phone timer.
+          +        switch completion {
+          +        case .waitingForReply: foldRun(voice: nil); return false
+          +        case .unsuccessful: stopRun(); return false
+          +        case .success: break
+          +        }
+                   state.result = result.map(Self.oneLine)
+                   state.task = task.map(Self.oneLine)
+                   return finish(alert: alert)
+          @@ -629,6 +669,8 @@ final class ActivityController {
+
+               private func finishRun(ifCount count: Int) {
+                   guard quietEnds, !inStep, state.stepCount == count else { return }
+          +        // An external agent went quiet without a verdict. Never celebrate a failed step.
+          +        guard state.failedCount == 0 else { stopRun(); return }
+                   finish(alert: true)
+               }
+
+          @@ -716,7 +758,7 @@ final class ActivityController {
+                       plainWaiting = false
+                       worker?.cancel(); worker = nil
+                       budget.spend(at: Self.now())
+          -            enqueue(content(), alert: alert)
+          +            enqueue(content(), alert: alert, deliveringOutcome: state.phase.isRunOutcome)
+                       return
+                   }
+                   plainWaiting = true
+          @@ -738,13 +780,17 @@ final class ActivityController {
+               }
+
+               /// Updates go out one after another, so an alert is never overtaken by an older update.
+          -    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?) {
+          +    private func enqueue(_ content: ActivityContent<PokiState>?, alert: AlertConfiguration?, deliveringOutcome: Bool = false) {
+                   guard let content, let activity else { return }
+                   let previous = tail
+          +        let delivery = deliveringOutcome ? OutcomeDelivery() : nil
+                   tally.sent += 1
+                   let queued = Date()
+                   tail = Task {
+          +            defer { delivery?.end() }
+                       await previous?.value
+          +            // Drop old progress queued before the task ended. Do not send a timer over the result.
+          +            if content.state.phase == .working, self.state.phase.isRunOutcome { return }
+                       if alert != nil, content.state.phase == .approval,
+                          self.state.phase != .approval || self.state.approval?.id != content.state.approval?.id {
+                           return
+          diff --git a/native/ios-app/Poki/App/AppModel.swift b/native/ios-app/Poki/App/AppModel.swift
+          index d91c1e0..f26c96e 100644
+          --- a/native/ios-app/Poki/App/AppModel.swift
+          +++ b/native/ios-app/Poki/App/AppModel.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-28 for Poki Live Activity completion.
+           // Adapted for Poki 0.5.7, 2026-12-28. Owner-selected Native Phone Control. AGPL-3.0-only.
+           // Modified 2026-12-28 for Poki app links.
+           import CryptoKit
+          @@ -2102,7 +2103,7 @@ final class AppModel {
+                       if state.phase == .stopped { return }
+                       // A task that just ended keeps its finished Live Activity, and one waiting on the owner
+                       // keeps what it asks.
+          -            if keepingDone, state.phase == .done || state.handoff != nil || state.approval != nil || state.needsPokiInFront { return }
+          +            if keepingDone, state.phase == .done || state.handoff != nil || state.approval != nil || state.question != nil || state.needsPokiInFront { return }
+                       state.phase = .idle; state.headline = "Runner asleep"; state.since = nil
+                   }
+               }
+          @@ -2572,8 +2573,11 @@ final class AppModel {
+                   if status.state == "failed" {
+                       let title = Self.problemText(code: status.code, fix: status.fix ?? status.detail ?? "The runner stopped")
+                       activity.update { $0.phase = .problem; $0.label = "Runner Stopped"; $0.headline = title }
+          -        } else if activity.state.approval != nil || activity.state.handoff != nil {
+          +        } else if activity.state.approval != nil || activity.state.handoff != nil || activity.state.question != nil {
+                       // Runner readiness must not replace a decision waiting for the owner.
+          +        } else if activity.state.phase.isRunOutcome, !chatTaskActive, !voice.isOn, outsideAgentsAtWork.isEmpty {
+          +            // A runner winding down may still report its last step after the task has ended.
+          +            return
+                   } else if let step = stepUnderWay {
+                       activity.update { $0.phase = .working; $0.headline = step.summary; $0.since = step.started; $0.runnerPaused = false }
+                   } else if !status.isRunning {
+          @@ -2636,14 +2640,15 @@ final class AppModel {
+                       log.add("agent", "started: \(summary)")
+                       if problem?.hasPrefix("An approval ran out") == true { problem = nil }
+                       let caller = currentCaller
+          -            let isLateEndedVoiceEvent = session == nil
+          +            let isLateLocalEvent = session == nil
+                           && !chatTaskActive
+                           && !voice.isOn
+                           && outsideAgentsAtWork.isEmpty
+          -                && lastVoiceEndedUptime.map { ProcessInfo.processInfo.systemUptime - $0 < 1.0 } == true
+          -            if !isLateEndedVoiceEvent {
+          +                && (activity.state.phase.isRunOutcome ||
+          +                    lastVoiceEndedUptime.map { ProcessInfo.processInfo.systemUptime - $0 < 1.0 } == true)
+          +            if !isLateLocalEvent {
+                           activity.update { state in
+          -                    if state.approval == nil && state.handoff == nil {
+          +                    if state.approval == nil && state.handoff == nil && state.question == nil {
+                                   if state.phase != .working || state.since == nil { state.since = Date() }
+                                   state.phase = .working
+                                   state.headline = summary
+          @@ -2978,24 +2983,33 @@ final class AppModel {
+                   }
+               }
+
+          +    /// Both chat engines have a terminal result before they release the phone.
+          +    @discardableResult
+          +    func finishChatActivity(acted: Bool, completion: ChatCompletion, result: String?, task: String?) -> Bool {
+          +        if acted {
+          +            return activity.finishNow(alert: true, result: result, task: task, completion: completion)
+          +        }
+          +        // A text-only reply has no phone action to mark as successful.
+          +        activity.update { state in
+          +            state.plan = nil
+          +            guard state.phase == .working, state.stepCount == 0, state.approval == nil, state.handoff == nil, state.question == nil else { return }
+          +            state.phase = .idle; state.headline = "Waiting for agent"; state.since = nil
+          +        }
+          +        return false
+          +    }
+          +
+               /// End the task, return to Poki and finish its Live Activity.
+          -    func chatTaskEnded(reply: String?, session: String, acted: Bool, inSplitView: Bool = false, result: String? = nil, task: String? = nil, localTask: String? = nil) {
+          +    func chatTaskEnded(reply: String?, session: String, acted: Bool, inSplitView: Bool = false, result: String? = nil, task: String? = nil, localTask: String? = nil, completion: ChatCompletion = .success) {
+                   lastShot = nil
+          +        let islandTold = finishChatActivity(acted: acted, completion: completion, result: result, task: task)
+                   guard acted else {
+                       if !inSplitView { finishTask(localTask: localTask) }
+                       else if let localTask { clearTaskScreenshots(localTask: localTask) }
+          -            // A turn that never touched the phone: nothing ran, so nothing is left showing as working.
+          -            activity.update { state in
+          -                state.plan = nil
+          -                guard state.phase == .working, state.stepCount == 0, state.approval == nil, state.handoff == nil, state.question == nil else { return }
+          -                state.phase = .idle; state.headline = "Waiting for agent"; state.since = nil
+          -            }
+                       // The owner's own reply still reaches them when they are elsewhere (a task sent from a shortcut).
+                       if !inFront, let reply, session == AskPoki.chat?.sessionID { postReply(reply) }
+                       return
+                   }
+                   // On a Dynamic Island the activity's own pop-up says the task is over: no banner on top of it.
+          -        let islandTold = activity.finishNow(alert: true, result: result, task: task)
+                   if !inSplitView {
+                       finishTask(localTask: localTask) { [weak self] in
+                           guard !islandTold else { return }
+          diff --git a/native/ios-app/Poki/Chat/ChatModel.swift b/native/ios-app/Poki/Chat/ChatModel.swift
+          index 1bdecc5..feea194 100644
+          --- a/native/ios-app/Poki/Chat/ChatModel.swift
+          +++ b/native/ios-app/Poki/Chat/ChatModel.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-28 for Poki Live Activity completion.
+           // Modified 2026-12-28 for Poki app links.
+           import Foundation
+           import PiSwiftAI
+          @@ -919,7 +920,12 @@ final class ChatModel {
+                       let current = runToken == token
+                       finishTaskSaves(completed: completed, stopped: stopAsked || countedScrollReplyQuestion != nil, token: token)
+                       if current { finishPlan(stopped: stopAsked) }
+          -            // The direct engine does not say when its task ends: the quiet wait finishes the run.
+          +            if current, !stopAsked {
+          +                let completion = ChatCompletion.resolve(completed: completed, waiting: countedScrollReplyQuestion != nil,
+          +                                                        verdict: taskResult?.success, lastCallOK: taskCalls.last?.ok)
+          +                app.finishChatActivity(acted: toolCalls > 0, completion: completion,
+          +                                       result: taskResult?.summary, task: taskText)
+          +            }
+                       if !current || app.drivesDuoCompanion { app.finishTask(switching: current && !stopAsked, localTask: localTask) } else {
+                           app.chatReleasesRun()
+                           app.clearTaskScreenshots(localTask: localTask)
+          @@ -1449,10 +1455,10 @@ final class ChatModel {
+                       if !usesSplitView { app.finishTask(switching: outcome == .stopped, localTask: localTask) }
+                       else if let localTask { app.clearTaskScreenshots(localTask: localTask) }
+                   } else {
+          -            // A finished run on the Live Activity says what it came to: finish_task's summary when the
+          -            // task succeeded, else the task itself. A failure's summary under Done would read as success.
+          +            let completion = ChatCompletion.resolve(completed: outcome == .done, waiting: waitingForReply,
+          +                                                    verdict: taskResult?.success, lastCallOK: taskCalls.last?.ok)
+                       app.chatTaskEnded(reply: reply, session: sessionID, acted: toolCalls > 0, inSplitView: usesSplitView,
+          -                              result: taskResult.flatMap { $0.success ? $0.summary : nil }, task: taskText, localTask: localTask)
+          +                              result: taskResult?.summary, task: taskText, localTask: localTask, completion: completion)
+                   }
+               }
+
+          diff --git a/native/ios-app/PokiTests/LiveActivityTests.swift b/native/ios-app/PokiTests/LiveActivityTests.swift
+          index 28fe969..67d932e 100644
+          --- a/native/ios-app/PokiTests/LiveActivityTests.swift
+          +++ b/native/ios-app/PokiTests/LiveActivityTests.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-28 for Poki Live Activity completion.
+           import ActivityKit
+           import Darwin
+           import PokiCore
+          @@ -9,6 +10,65 @@ import XCTest
+
+           @MainActor
+           final class LiveActivityTests: XCTestCase {
+          +    func testCompletionReplacesEveryTimerAndNextTaskGetsItsOwnClock() throws {
+          +        let activity = ActivityController()
+          +        let start = Date().addingTimeInterval(-90)
+          +        activity.setChatOwnsCompletion(true)
+          +        activity.update { $0.phase = .working; $0.since = start; $0.headline = "Open Clock" }
+          +        XCTAssertEqual(activity.state.face.meta, .elapsed(start))
+          +        activity.record(step: "Open Clock", ok: true)
+          +        activity.finishNow(alert: false, task: "Open Clock", completion: .success)
+          +        let ended = try XCTUnwrap(activity.state.endedAt)
+          +        activity.record(step: "Late step", ok: true)
+          +        activity.setChatOwnsCompletion(false)
+          +        let state = try XCTUnwrap(activity.content()).state
+          +        XCTAssertEqual(state.phase, .done)
+          +        XCTAssertEqual(state.endedAt, ended)
+          +        XCTAssertEqual(state.stepCount, 1)
+          +        XCTAssertTrue(state.face.showsTaskSuccess)
+          +        XCTAssertEqual(state.face.compact, .symbol("checkmark.circle", .done))
+          +        XCTAssertEqual(state.face.meta, .symbol("checkmark.circle", .done))
+          +        XCTAssertEqual(state.face.lockMeta ?? state.face.meta, .symbol("checkmark.circle", .done))
+          +        XCTAssertEqual(state.face.bottom, .none)
+          +        activity.setChatOwnsCompletion(true)
+          +        activity.update { $0.phase = .working; $0.headline = "Read Notes" }
+          +        XCTAssertFalse(activity.state.face.showsTaskSuccess)
+          +        XCTAssertNil(activity.state.endedAt)
+          +        XCTAssertGreaterThan(try XCTUnwrap(activity.state.since), start)
+          +        guard case .progress(_, true) = activity.state.face.bottom else { return XCTFail("Missing Stop") }
+          +    }
+          +
+          +    func testOnlySuccessfulOutcomesShowTheCheck() {
+          +        XCTAssertEqual(ChatCompletion.resolve(completed: true, waiting: false, verdict: nil, lastCallOK: true), .success)
+          +        XCTAssertEqual(ChatCompletion.resolve(completed: true, waiting: false, verdict: true, lastCallOK: true), .success)
+          +        XCTAssertEqual(ChatCompletion.resolve(completed: true, waiting: false, verdict: false, lastCallOK: true), .unsuccessful)
+          +        XCTAssertEqual(ChatCompletion.resolve(completed: true, waiting: false, verdict: nil, lastCallOK: false), .unsuccessful)
+          +        XCTAssertEqual(ChatCompletion.resolve(completed: false, waiting: false, verdict: true, lastCallOK: true), .unsuccessful)
+          +        XCTAssertEqual(ChatCompletion.resolve(completed: false, waiting: true, verdict: nil, lastCallOK: true), .waitingForReply)
+          +        for completion in [ChatCompletion.unsuccessful, .waitingForReply] {
+          +            let activity = ActivityController()
+          +            activity.update { $0.phase = .working }
+          +            activity.finishNow(alert: false, completion: completion)
+          +            XCTAssertFalse(activity.state.face.showsTaskSuccess)
+          +            XCTAssertNil(activity.state.since)
+          +        }
+          +        let pending = ActivityController()
+          +        pending.update { $0.phase = .question; $0.question = .init(id: "q", text: "Which app?", since: Date()) }
+          +        pending.finishNow(alert: false)
+          +        XCTAssertEqual(pending.state.phase, .question)
+          +        XCTAssertFalse(pending.state.face.showsTaskSuccess)
+          +    }
+          +
+          +    func testSilentFailureCannotBecomeSuccess() async throws {
+          +        let activity = ActivityController()
+          +        activity.finishAfter = .milliseconds(20)
+          +        activity.update { $0.phase = .working }
+          +        activity.record(step: "Open Clock", ok: false)
+          +        try await Task.sleep(for: .milliseconds(100))
+          +        XCTAssertEqual(activity.state.phase, .stopped)
+          +        XCTAssertFalse(activity.state.face.showsTaskSuccess)
+          +    }
+          +
+               func testActivityPayloadBoundsUnicodeWithoutChangingControllerState() throws {
+                   let activity = ActivityController()
+                   let headline = String(repeating: "👩🏽‍💻", count: 500)
+          diff --git a/native/ios-app/Shared/ActivityFace.swift b/native/ios-app/Shared/ActivityFace.swift
+          index 5bf8fb2..6aa4412 100644
+          --- a/native/ios-app/Shared/ActivityFace.swift
+          +++ b/native/ios-app/Shared/ActivityFace.swift
+          @@ -1,4 +1,4 @@
+          -// Modified 2026-12-28 for Poki app links.
+          +// Modified 2026-12-28 for Poki app links and Live Activity completion.
+           import Foundation
+
+           typealias PokiState = PokiActivityAttributes.ContentState
+          @@ -67,6 +67,9 @@ enum ActivityBear: String, Hashable {
+           /// live in one table (`PokiState.face`) instead of a switch in every view. Layout, words and colours
+           /// follow ESP-344's final design (定稿规格): black, white and grey, and Poki's blue as the one accent.
+           struct ActivityFace: Hashable {
+          +    static let successSymbol = "checkmark.circle"
+          +    var showsTaskSuccess: Bool { compact == .symbol(Self.successSymbol, .done) }
+          +
+               enum Meta: Hashable {
+                   case none
+                   /// A short count or location ("2 of 6", "Settings").
+          @@ -136,7 +139,7 @@ struct ActivityFace: Hashable {
+               var eventTone: ActivityTone = .accent
+               /// The top-right value.
+               var meta: Meta
+          -    /// The Lock Screen card's value where it differs (a finished run shows when it ended).
+          +    /// The Lock Screen card's value where it differs.
+               var lockMeta: Meta? = nil
+               /// The main title line.
+               var content: String
+          @@ -346,15 +349,15 @@ extension PokiState {
+                       // Done once: over what the run came to where that is known, else as the title.
+                       let line = doneLine
+                       return ActivityFace(
+          -                symbol: "checkmark.circle.fill",
+          +                symbol: ActivityFace.successSymbol,
+                           bear: .done, size: .low,
+                           kicker: line == nil ? nil : StatusWord.done.text,
+          -                meta: .symbol("checkmark", .accent), lockMeta: ActivityFace.Meta.none,
+          +                meta: .symbol(ActivityFace.successSymbol, .done),
+                           content: line ?? StatusWord.done.text,
+                           subtitle: runTime,
+                           bottom: .none,
+                           thumbnail: hasThumbnail ? .large : .none,
+          -                compact: .symbol("checkmark", .accent))
+          +                compact: .symbol(ActivityFace.successSymbol, .done))
+                   case .stopped:
+                       return ActivityFace(
+                           symbol: "stop.circle.fill",
+          diff --git a/native/ios-app/Shared/ActivityViews.swift b/native/ios-app/Shared/ActivityViews.swift
+          index d55be68..469b5b7 100644
+          --- a/native/ios-app/Shared/ActivityViews.swift
+          +++ b/native/ios-app/Shared/ActivityViews.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-28 for Poki Live Activity completion.
+           // The Live Activity's views. The structure (one card per surface drawn from one presentation, the
+           // expanded island's content under the camera, the approval buttons, the compact status) is ported
+           // from AgentLiveActivityWidget.swift in Clarklevis1995/dsh-mobile (commit ebe19764,
+          @@ -406,6 +407,8 @@ struct CompactTrailing: View {
+                       if narrow { self.narrow(palette) } else { wide(palette) }
+                   }
+                   .environment(\.colorScheme, .dark)
+          +        // Discard the system's counting Text when switching to or from the final check.
+          +        .id(face.showsTaskSuccess)
+                   .animation(dimmed ? nil : ActivityMotion.step, value: face.compact)
+               }
+
+          @@ -514,12 +517,20 @@ private struct NarrowBear: View {
+               }
+           }
+
+          -/// Another app's activity shares the island: only the bear, no ring, the whole bear inside the
+          -/// circle's visible part (the circle less the 4.33 points the system cuts off), placed per pose.
+          +/// When the island is shared, use the whole circle for the success mark or the current bear.
+           struct MinimalView: View {
+               var face: ActivityFace
+               @Environment(\.isLuminanceReduced) private var dimmed
+               var body: some View {
+          +        if face.showsTaskSuccess {
+          +            TaskSuccessMark(side: 21)
+          +                .frame(width: ActivityMetrics.narrowCircle, height: ActivityMetrics.narrowCircle)
+          +        } else {
+          +            bear
+          +        }
+          +    }
+          +
+          +    private var bear: some View {
+                   let side = ActivityMetrics.circleBear
+                   let inset = ActivityMetrics.compactClip
+                   let origin = face.bear.circleOrigin
+          @@ -696,14 +707,30 @@ private struct MetaCluster: View {
+               }
+           }
+
+          -/// A tick in the accent colour, or the red disc of a problem with its mark in white.
+          +/// One green glyph gives the check and its ring equal contrast in every island size.
+          +private struct TaskSuccessMark: View {
+          +    var side: CGFloat
+          +    var body: some View {
+          +        Image(systemName: ActivityFace.successSymbol)
+          +            .renderingMode(.template)
+          +            .resizable()
+          +            .scaledToFit()
+          +            .fontWeight(.semibold)
+          +            .foregroundStyle(Color(red: 48.0 / 255, green: 209.0 / 255, blue: 88.0 / 255))
+          +            .frame(width: side, height: side)
+          +            .accessibilityLabel(Text(verbatim: StatusWord.done.text))
+          +    }
+          +}
+          +
+           private struct StateSymbol: View {
+               var name: String
+               var tone: ActivityTone
+               var palette: ActivityPalette
+               var size: CGFloat
+               var body: some View {
+          -        if tone == .problem {
+          +        if tone == .done && name == ActivityFace.successSymbol {
+          +            TaskSuccessMark(side: size + 4)
+          +        } else if tone == .problem {
+                       Image(systemName: name).font(.system(size: size, weight: .semibold))
+                           .symbolRenderingMode(.palette).foregroundStyle(.white, ActivityTheme.red)
+                   } else {
+          POKI_COMPLETE
+          xcrun swiftc -parse native/ios-app/Shared/Activity{Face,Views}.swift native/ios-app/Poki/Activity/ActivityController.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Chat/ChatModel.swift native/ios-app/PokiTests/LiveActivityTests.swift
+          git diff --check -- native/ios-app
           git add -u -- native/ios-app
           python3 - <<'PY'
           from pathlib import Path
@@ -521,6 +970,11 @@ jobs:
           assert 'paired_control_selected' in (ios/"Native/RecoveredNative.m").read_text()
           assert 'activity?.hasActiveRecordingActivity == true' in (ios/"App/AppModel.swift").read_text()
           assert 'supported && (defaults.object(forKey: preference) as? Bool ?? true)' in (ios/"Runtime/NativePhoneControl.swift").read_text()
+          assert 'static let successSymbol = "checkmark.circle"' in (ios.parent/"Shared/ActivityFace.swift").read_text()
+          assert "TaskSuccessMark" in (ios.parent/"Shared/ActivityViews.swift").read_text()
+          assert (ios/"Chat/ChatModel.swift").read_text().count("ChatCompletion.resolve(") == 2
+          assert "case .unsuccessful: stopRun()" in (ios/"Activity/ActivityController.swift").read_text()
+          print("Task results and Dynamic Island completion verified.")
           print("On-device signing, paired default, Live Activity and standard session guard verified.")
           PY
           git diff --cached --stat
@@ -534,7 +988,7 @@ jobs:
         uses: ./.github/actions/build-ipa
         with:
           version: '0.5.7'
-          build: '3215'
+          build: '3216'
           editions: external
 
       - name: Check packaging and model ID in the compiled app
@@ -555,7 +1009,7 @@ jobs:
               assert app["CFBundleIdentifier"] == "nz.zheha.poki.astratest"
               assert app["CFBundleDisplayName"] == widget["CFBundleDisplayName"] == "Poki"
               assert app["CFBundleName"] == "Poki"
-              assert str(app["CFBundleVersion"]) == str(widget["CFBundleVersion"]) == "3215"
+              assert str(app["CFBundleVersion"]) == str(widget["CFBundleVersion"]) == "3216"
               assert app["CFBundleShortVersionString"] == "0.5.7"
               assert app["DTXcodeBuild"] == "27B52"
               assert widget["CFBundleIdentifier"] == app["CFBundleIdentifier"] + ".widgets"
