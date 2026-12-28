@@ -8,8 +8,8 @@ on:
       runner:
         description: Toolchain for this personal build
         type: choice
-        default: macos-26
-        options: [macos-26, xcode-27]
+        default: macos-26-intel
+        options: [macos-26-intel, macos-26, xcode-27]
   push:
     branches: [dev/poki-native-63]
     paths: [.github/workflows/poki-native.yml]
@@ -23,8 +23,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner == 'xcode-27' && 'xcode-27' || 'macos-26' }}
-    timeout-minutes: 90
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 155
     env:
       POKI_RUNNER: ${{ inputs.runner == 'xcode-27' && 'xcode-27' || 'macos-26' }}
       POKI_REF: b15a8a7aa99a8d9be36ab001761ead198f0cd0da
@@ -510,7 +510,9 @@ jobs:
           test "$(xcodebuild -version | tail -1)" = 'Build version 17F113'
           test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.5'
           echo "SDK_BUILD=$(xcrun --sdk iphoneos --show-sdk-build-version)" >> "$GITHUB_ENV"
-          if ! xcrun metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          if ! xcrun metal --version > "$RUNNER_TEMP/metal.log" 2>&1 || grep -qiE 'missing Metal|not found|cannot execute' "$RUNNER_TEMP/metal.log"; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
           xcrun metal --version
           rustup update stable --no-self-update
           rustup default stable
@@ -529,14 +531,17 @@ jobs:
             build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a*
           key: personal26-${{ hashFiles('native/launcher/src/**', 'native/launcher/include/**', 'native/launcher/Cargo.*', 'native/launcher/fetch-idevice.sh', 'native/patches/**', 'bin/setup', 'desktop/core/src/**', 'desktop/core/Cargo.*', 'native/codex-voice/src/**', 'native/codex-voice/Cargo.toml', 'native/codex-voice/build.sh', 'native/codex-voice/poki_codex_voice.h') }}
 
-      - name: Compile Rust libraries for iPhone
+      - name: Build PokiLauncher for iPhone
         if: inputs.runner != 'xcode-27' && steps.libs.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           native/launcher/fetch-idevice.sh
           cargo build --release --locked --target aarch64-apple-ios --manifest-path native/launcher/Cargo.toml
-          native/codex-voice/build.sh build aarch64-apple-ios
+      - name: Compile voice support for iPhone
+        if: inputs.runner != 'xcode-27' && steps.libs.outputs.cache-hit != 'true'
+        shell: bash
+        run: native/codex-voice/build.sh build aarch64-apple-ios
 
       - name: Retain the libraries for follow-up builds
         if: inputs.runner != 'xcode-27' && steps.libs.outputs.cache-hit != 'true'
