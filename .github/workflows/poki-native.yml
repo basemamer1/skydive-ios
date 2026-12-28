@@ -4,18 +4,12 @@
 name: Poki 0.5.5 with optional native phone control
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: Toolchain for this personal build
-        type: choice
-        default: macos-26-intel
-        options: [macos-26-intel, macos-26, xcode-27]
   push:
     branches: [dev/poki-native-63]
     paths: [.github/workflows/poki-native.yml]
 
 concurrency:
-  group: poki-native-ios-63-${{ inputs.runner == 'xcode-27' && 'xcode-27' || 'macos-26' }}
+  group: poki-native-ios-63
   cancel-in-progress: true
 
 permissions:
@@ -23,10 +17,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 155
+    runs-on: xcode-27
+    timeout-minutes: 90
     env:
-      POKI_RUNNER: ${{ inputs.runner == 'xcode-27' && 'xcode-27' || 'macos-26' }}
       POKI_REF: b15a8a7aa99a8d9be36ab001761ead198f0cd0da
     steps:
       - name: Fetch Poki 0.5.5 only
@@ -458,31 +451,10 @@ jobs:
               strings.write_text(raw)
           print("Integrated paired services. Existing PokiCore approvals and the Live Activity are required.")
           POKI_PORT
-          if [ "$POKI_RUNNER" = macos-26 ]; then
-            python3 - <<'BROWSER'
-          # The iOS 26 SDK lacks WebKit's mainFrameNavigation. Use Poki's existing older delegate
-          # implementation consistently while retaining the same URL policy and stopped-navigation checks.
-          from pathlib import Path
-          src=Path("native/ios-app/Poki/Browser/PokiBrowser.swift")
-          s=src.read_text()
-          assert s.count('if #available(iOS 27.0, *)')==3
-          s=s.replace("        if #available(iOS 27.0, *) { return false }\n","")
-          start=s.index('        if #available(iOS 27.0, *) {\n            guard navigation === activeNavigation')
-          end=s.index('if hasStopped {',start)
-          s=s[:start]+'        '+s[end:]
-          s=s.replace('if #unavailable(iOS 27.0), hasStopped,','if hasStopped,')
-          a=s.index('        if #available(iOS 27.0, *), navigationAction.targetFrame')
-          b=s.index('        #if DEBUG',a)
-          s=s[:a]+s[b:]
-          assert "let navigation = navigationAction.mainFrameNavigation" not in s
-          assert 'BrowserAddress.refusal(target)' in s
-          src.write_text("// Personal iPhone build, 2026-12-28. Compile the pre-iOS-27 WebKit delegate.\n"+s)
-          BROWSER
-          fi
           git add -- native/ios-app/Poki native/launcher
           git diff --cached --check -- native/ios-app/Poki/Chat native/ios-app/Poki/App
           git diff --exit-code HEAD -- native/ios/PokiCore native/ios-app/Poki/Activity
-          xcrun swiftc -parse native/ios-app/Poki/Runtime/Native{PhoneControl,ServicesWDA}.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Chat/PokiDetailsView.swift native/ios-app/Poki/Browser/PokiBrowser.swift
+          xcrun swiftc -parse native/ios-app/Poki/Runtime/Native{PhoneControl,ServicesWDA}.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Chat/PokiDetailsView.swift
           git add -u -- native/ios-app
           git diff --cached --stat
           # Include the exact patched source tree, build scripts and license in the download.
@@ -491,88 +463,12 @@ jobs:
           git diff --cached > result/poki-native.patch
           cp LICENSE result/
 
-      - name: Build with Poki's release toolchain for iPhone Duo when selected
-        if: inputs.runner == 'xcode-27'
+      - name: Use Poki's pinned Xcode and build its external VPN edition
         uses: ./.github/actions/build-ipa
         with:
           version: '0.5.5'
           build: '3049'
           editions: external
-
-      # This personal development build targets a regular iPhone. The upstream release
-      # manifest stays unchanged. Use the xcode-27 runner for an iPhone Duo.
-      - name: Verify the stable personal build toolchain
-        if: inputs.runner != 'xcode-27'
-        run: |
-          set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
-          xcodebuild -version
-          test "$(xcodebuild -version | tail -1)" = 'Build version 17F113'
-          test "$(xcrun --sdk iphoneos --show-sdk-version)" = '26.5'
-          echo "SDK_BUILD=$(xcrun --sdk iphoneos --show-sdk-build-version)" >> "$GITHUB_ENV"
-          if ! xcrun metal --version > "$RUNNER_TEMP/metal.log" 2>&1 || grep -qiE 'missing Metal|not found|cannot execute' "$RUNNER_TEMP/metal.log"; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-          xcrun metal --version
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup target add aarch64-apple-ios
-          command -v xcodegen >/dev/null || brew install xcodegen
-          native/ios-app/scripts/make-assets.sh
-          xcodegen generate --spec native/ios-app/project-external.yml
-
-      - name: Restore compiled device and voice libraries
-        if: inputs.runner != 'xcode-27'
-        id: libs
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            native/launcher/target/aarch64-apple-ios/release/libpoki_launcher.a
-            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a*
-          key: personal26-${{ hashFiles('native/launcher/src/**', 'native/launcher/include/**', 'native/launcher/Cargo.*', 'native/launcher/fetch-idevice.sh', 'native/patches/**', 'bin/setup', 'desktop/core/src/**', 'desktop/core/Cargo.*', 'native/codex-voice/src/**', 'native/codex-voice/Cargo.toml', 'native/codex-voice/build.sh', 'native/codex-voice/poki_codex_voice.h') }}
-
-      - name: Build PokiLauncher for iPhone
-        if: inputs.runner != 'xcode-27' && steps.libs.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          native/launcher/fetch-idevice.sh
-          cargo build --release --locked --target aarch64-apple-ios --manifest-path native/launcher/Cargo.toml
-      - name: Compile voice support for iPhone
-        if: inputs.runner != 'xcode-27' && steps.libs.outputs.cache-hit != 'true'
-        shell: bash
-        run: native/codex-voice/build.sh build aarch64-apple-ios
-
-      - name: Retain the libraries for follow-up builds
-        if: inputs.runner != 'xcode-27' && steps.libs.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            native/launcher/target/aarch64-apple-ios/release/libpoki_launcher.a
-            build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a*
-          key: personal26-${{ hashFiles('native/launcher/src/**', 'native/launcher/include/**', 'native/launcher/Cargo.*', 'native/launcher/fetch-idevice.sh', 'native/patches/**', 'bin/setup', 'desktop/core/src/**', 'desktop/core/Cargo.*', 'native/codex-voice/src/**', 'native/codex-voice/Cargo.toml', 'native/codex-voice/build.sh', 'native/codex-voice/poki_codex_voice.h') }}
-
-      - name: Build and package the personal external edition
-        if: inputs.runner != 'xcode-27'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p build out
-          if ! xcodebuild build -project native/ios-app/PokiExternal.xcodeproj -scheme Poki \
-             -configuration Release -destination generic/platform=iOS -derivedDataPath build/app-external \
-             CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO ARCHS=arm64 \
-             MARKETING_VERSION=0.5.5 CURRENT_PROJECT_VERSION=3049 POKI_SIRI_TOOLS_FLAG="" \
-             > build/app-external.log 2>&1; then
-            grep -Ei 'error:|failed|cannot find' build/app-external.log | cut -c1-400 | tail -60 || true
-            tail -15 build/app-external.log | cut -c1-400
-            exit 1
-          fi
-          app="build/app-external/Build/Products/Release-iphoneos/Poki.app"
-          test "$(plutil -extract DTXcodeBuild raw "$app/Info.plist")" = 17F113
-          test "$(plutil -extract DTSDKBuild raw "$app/Info.plist")" = "$SDK_BUILD"
-          native/ios-app/scripts/package-app.sh "$app" external out/Poki-external-unsigned.ipa 0.5.5 3049
-          python3 native/ios-app/scripts/export-signing.py "$app" external out/signing/external
-          ditto -c -k --keepParent out/signing out/Poki-signing.zip
 
       - name: Check packaging and model ID in the compiled app
         shell: bash
