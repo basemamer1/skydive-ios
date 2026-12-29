@@ -1,7 +1,7 @@
 # Custom Poki test build for iOS 27, AGPL-3.0-only.
 # Both source revisions are pinned. The second checkout supplies the native transport.
 # The resulting app is unsigned. No account data, keys or provisioning profiles belong here.
-name: Poki 0.5.7 with paired control and task completion
+name: Poki 0.5.7 with Astra effort, multiline chat and request alerts
 on:
   workflow_dispatch:
   push:
@@ -966,6 +966,1104 @@ jobs:
           POKI_COMPLETE
           xcrun swiftc -parse native/ios-app/Shared/Activity{Face,Views}.swift native/ios-app/Poki/Activity/ActivityController.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Chat/ChatModel.swift native/ios-app/PokiTests/LiveActivityTests.swift
           git diff --check -- native/ios-app
+          # Add effort, multiline input, and per-request Live Activity updates.
+          git apply - <<'POKI_3217'
+          diff --git a/native/ios-app/Poki/Activity/ActivityController.swift b/native/ios-app/Poki/Activity/ActivityController.swift
+          index ff98830..c577ad1 100644
+          --- a/native/ios-app/Poki/Activity/ActivityController.swift
+          +++ b/native/ios-app/Poki/Activity/ActivityController.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Keep requests ahead of progress, deliver alerts and withdraw obsolete reminders.
+           // Modified 2026-12-28 for Poki Live Activity completion.
+           // The sending path is ported from two Live Activity managers: the latest-wins coalescing worker, the
+           // ordered operation tail and the update policy from AgentLiveActivityManager.swift in
+          @@ -322,6 +323,10 @@ final class ActivityController {
+               /// the Lock Screen or in the island.
+               @discardableResult
+               func end(dismissalPolicy: ActivityUIDismissalPolicy? = nil) -> Task<Void, Never>? {
+          +        if state.question != nil { QuestionNotice.cancel() }
+          +        if state.handoff != nil || state.question != nil { AttentionNotice.clear() }
+          +        if let id = state.approval?.id { ApprovalNotice.clear(id) }
+          +        state.approval = nil; state.handoff = nil
+                   wanted = nil
+                   chatOwnsCompletion = false
+                   finishTimer?.cancel(); foldTimer?.cancel(); eventTimer?.cancel()
+          @@ -412,11 +417,25 @@ final class ActivityController {
+                   }
+                   // Something needs the person and there is no Live Activity to pop up: a banner instead (an
+                   // approval and a pairing code have their own).
+          -        if let banner = attention, activity == nil {
+          -            AttentionNotice.post(title: banner.title, body: banner.body)
+          +        if old.question?.id != state.question?.id { QuestionNotice.cancel() }
+          +        if let id = old.approval?.id, id != state.approval?.id { ApprovalNotice.clear(id) }
+          +        if old.handoff?.id != state.handoff?.id || old.question?.id != state.question?.id ||
+          +            (old.phase == .problem && state.phase != .problem) {
+          +            AttentionNotice.clear()
+          +        }
+          +        if let banner = attention {
+          +            if activity == nil {
+          +                AttentionNotice.post(title: banner.title, body: banner.body)
+          +            } else if state.phase == .question {
+          +                QuestionNotice.schedule(text: String(activity: "Answer in Poki"))
+          +            } else if state.phase == .handoff, let handoff = state.handoff,
+          +                      handoff.kind != .automationPasscode, handoff.kind != .runnerPasscode {
+          +                AttentionNotice.post(title: String(activity: "Your turn"),
+          +                                     body: AppLocalization.text(LocalizedStringResource("Poki is waiting for you.")),
+          +                                     after: ApprovalNotice.islandReminderDelay)
+          +            }
+                   }
+                   attention = nil
+          -        if state.handoff == nil, state.question == nil, state.phase != .problem, old.handoff != nil || old.question != nil || old.phase == .problem { AttentionNotice.clear() }
+                   send(alert: alert, critical: Self.isCritical(state, after: old))
+               }
+               /// The hand-off or problem this change pops up for (`update` posts a banner when no activity runs).
+          @@ -549,7 +568,7 @@ final class ActivityController {
+               /// Updates that change what the person must do or know go out at once, ahead of plain progress.
+               private static func isCritical(_ state: PokiState, after old: PokiState) -> Bool {
+                   state.phase != old.phase || state.approval?.id != old.approval?.id || state.decision != old.decision || state.pin != old.pin
+          -            || state.question?.id != old.question?.id || (state.phase == .idle && state.voice != old.voice)
+          +            || state.handoff?.id != old.handoff?.id || state.question?.id != old.question?.id || (state.phase == .idle && state.voice != old.voice)
+               }
+
+               func showOpenPokiFirst() {
+          @@ -653,7 +672,22 @@ final class ActivityController {
+                   // canFinishRun already protected any live approval, handoff or question.
+                   // A follow-up waiting in the chat itself has no active phone timer.
+                   switch completion {
+          -        case .waitingForReply: foldRun(voice: nil); return false
+          +        case .waitingForReply:
+          +            // There is no live phone action here. Show a short reply cue in place of
+          +            // the timer, using the normal terminal lifecycle so another task can start.
+          +            planFinished = true
+          +            runAnnounced = false
+          +            eventTimer?.cancel()
+          +            state.phase = .stopped
+          +            state.headline = PokiState.replyHeadline
+          +            state.since = nil
+          +            state.endedAt = Date()
+          +            state.event = nil
+          +            state.thumbnailVersion = 0
+          +            let popUp = alert ? critical(StatusWord.needsAnswer.text, String(activity: "Answer in Poki")) : nil
+          +            send(alert: popUp, critical: true)
+          +            armFold()
+          +            return false
+                   case .unsuccessful: stopRun(); return false
+                   case .success: break
+                   }
+          @@ -758,7 +792,8 @@ final class ActivityController {
+                       plainWaiting = false
+                       worker?.cancel(); worker = nil
+                       budget.spend(at: Self.now())
+          -            enqueue(content(), alert: alert, deliveringOutcome: state.phase.isRunOutcome)
+          +            let request = alert != nil && (state.phase == .approval || state.phase == .question || state.phase == .handoff)
+          +            enqueue(content(), alert: alert, deliveringOutcome: state.phase.isRunOutcome || request)
+                       return
+                   }
+                   plainWaiting = true
+          @@ -789,12 +824,9 @@ final class ActivityController {
+                   tail = Task {
+                       defer { delivery?.end() }
+                       await previous?.value
+          -            // Drop old progress queued before the task ended. Do not send a timer over the result.
+          -            if content.state.phase == .working, self.state.phase.isRunOutcome { return }
+          -            if alert != nil, content.state.phase == .approval,
+          -               self.state.phase != .approval || self.state.approval?.id != content.state.approval?.id {
+          -                return
+          -            }
+          +            // A prompt may have arrived, been replaced or been answered while an older
+          +            // update waited for ActivityKit. Never replay it over the current request.
+          +            guard ActivityUpdatePolicy.shouldDeliver(content.state, over: self.state) else { return }
+                       let began = Date()
+                       if let alert { await activity.update(content, alertConfiguration: alert) } else { await activity.update(content) }
+                       if self.activity?.id == activity.id { self.tally.answered += 1 }
+          @@ -922,14 +954,37 @@ final class ActivityController {
+               }
+           }
+
+          -/// A step from the agent never replaces an approval that is still waiting or being answered: the
+          -/// phase stays until the approval itself ends. (dsh-mobile's AgentLiveActivityUpdatePolicy.)
+          +/// The latest request owns the island until it is answered, stopped or replaced.
+           enum ActivityUpdatePolicy {
+               static func settle(_ incoming: inout PokiState, over current: PokiState) {
+          -        guard current.phase.holdsApproval, incoming.phase == .working,
+          -              let approval = incoming.approval, approval.id == current.approval?.id else { return }
+          -        incoming.phase = current.phase
+          -        incoming.decision = current.decision
+          +        guard incoming.phase == .working || incoming.phase == .idle else { return }
+          +        if let approval = incoming.approval {
+          +            if current.phase == .deciding, approval.id == current.approval?.id {
+          +                incoming.phase = .deciding
+          +                incoming.decision = current.decision
+          +            } else {
+          +                incoming.phase = .approval
+          +            }
+          +        } else if incoming.question != nil {
+          +            incoming.phase = .question
+          +        } else if incoming.handoff != nil {
+          +            incoming.phase = .handoff
+          +        }
+          +    }
+          +
+          +    static func shouldDeliver(_ queued: PokiState, over latest: PokiState) -> Bool {
+          +        if queued.phase == .working && latest.phase.isRunOutcome { return false }
+          +        if queued.awaitsChatReply { return latest.awaitsChatReply && queued.endedAt == latest.endedAt }
+          +        if queued.phase == .approval || latest.phase == .approval {
+          +            return queued.phase == latest.phase && queued.approval?.id == latest.approval?.id
+          +        }
+          +        if queued.phase == .question || latest.phase == .question {
+          +            return queued.phase == latest.phase && queued.question?.id == latest.question?.id
+          +        }
+          +        if queued.phase == .handoff || latest.phase == .handoff {
+          +            return queued.phase == latest.phase && queued.handoff?.id == latest.handoff?.id
+          +        }
+          +        return true
+               }
+           }
+
+          diff --git a/native/ios-app/Poki/Activity/ApprovalNotice.swift b/native/ios-app/Poki/Activity/ApprovalNotice.swift
+          index 743cf82..add227f 100644
+          --- a/native/ios-app/Poki/Activity/ApprovalNotice.swift
+          +++ b/native/ios-app/Poki/Activity/ApprovalNotice.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Schedule a short, cancellable backup after each unanswered request.
+           import Foundation
+           import UserNotifications
+
+          @@ -43,7 +44,7 @@ enum NoticeDelivery {
+           /// A time-sensitive notification that keeps an unanswered approval available after iOS collapses
+           /// the island. Without a Live Activity, the notification is the immediate prompt.
+           enum ApprovalNotice {
+          -    static let islandReminderDelay: TimeInterval = 8
+          +    static let islandReminderDelay: TimeInterval = 5
+               static let category = "approval"
+               /// The same buttons and Don't Ask Again, for a step the owner can stop being asked about.
+               static let optionalCategory = "approval.optional"
+          @@ -177,25 +178,24 @@ enum PairingNotice {
+           /// not let an app start one. A time-sensitive banner instead.
+           enum AttentionNotice {
+               static let id = "poki-attention"
+          -    @MainActor static func post(title: String, body: String) {
+          +    @MainActor static func post(title: String, body: String, after delay: TimeInterval = 0) {
+                   let content = UNMutableNotificationContent()
+                   content.title = title
+                   content.body = body
+                   content.sound = .default
+                   content.interruptionLevel = .timeSensitive
+          -        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content, trigger: nil), replacing: .delivered)
+          +        let trigger = delay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false) : nil
+          +        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content, trigger: trigger), replacing: .both)
+               }
+               @MainActor static func clear() {
+          -        NoticeDelivery.clear(id, .delivered)
+          +        NoticeDelivery.clear(id, .both)
+               }
+           }
+
+          -/// The one reminder for the chat's question: ten minutes after it was asked, if it still waits. The
+          -/// Live Activity says the question at once; this banner comes once and never again. Scheduled with the
+          -/// system, so it comes while Poki is in the background too.
+          +/// One backup reminder if the island folded or the phone suspended Poki before the owner saw it.
+           enum QuestionNotice {
+               static let id = "poki-question"
+          -    static let after: TimeInterval = 600
+          +    static let after = ApprovalNotice.islandReminderDelay
+
+               @MainActor static func schedule(text: String) {
+                   let content = UNMutableNotificationContent()
+          diff --git a/native/ios-app/Poki/App/AppModel.swift b/native/ios-app/Poki/App/AppModel.swift
+          index f26c96e..587792c 100644
+          --- a/native/ios-app/Poki/App/AppModel.swift
+          +++ b/native/ios-app/Poki/App/AppModel.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Keep requests visible across app switches and ignore late answers.
+           // Modified 2026-12-28 for Poki Live Activity completion.
+           // Adapted for Poki 0.5.7, 2026-12-28. Owner-selected Native Phone Control. AGPL-3.0-only.
+           // Modified 2026-12-28 for Poki app links.
+          @@ -2298,7 +2299,7 @@ final class AppModel {
+                   if updateActivity {
+                       activity.update { state in
+                           state.runnerPaused = false
+          -                if state.approval == nil && state.handoff == nil {
+          +                if state.approval == nil && state.handoff == nil && state.question == nil {
+                               state.phase = .working
+                               state.headline = "Starting the runner"
+                               state.since = Date()
+          @@ -2947,21 +2948,20 @@ final class AppModel {
+                   }
+               }
+
+          -    /// The chat's model asked the owner something (ask_user) and waits: the Live Activity says so until
+          -    /// the answer comes, and one notification reminds the owner after ten minutes, never more.
+          +    /// A request stays visible until this specific question is answered or the task stops.
+               func chatQuestionAsked(id: String, text: String) {
+          +        guard activity.state.approval == nil, activity.state.handoff == nil else { return }
+          +        cancelLiveActivityReturn()
+                   activity.update { state in
+                       state.question = .init(id: id, text: String(text.prefix(160)), since: Date())
+                       state.phase = .question
+                   }
+          -        QuestionNotice.schedule(text: text)
+               }
+
+               /// The question was answered, or its task stopped: the run goes on, or ends as a stopped task does.
+               func chatQuestionEnded(id: String, answered: Bool) {
+          -        QuestionNotice.cancel()
+          +        guard activity.state.question?.id == id else { return }
+                   activity.update { state in
+          -            guard state.question?.id == id else { return }
+                       state.question = nil
+                       guard state.phase == .question else { return }
+                       // Unanswered (stopped) before any step: nothing ran, so nothing is left showing as working.
+          @@ -3021,7 +3021,10 @@ final class AppModel {
+                               guard let self, UIApplication.shared.applicationState != .active else { return }
+                               self.log.add("chat", "the task ended away from Poki: time-sensitive notification sent")
+                               // The result stays in Poki: a reply can hold what the task just read on the screen.
+          -                    self.postReply(AppLocalization.text(LocalizedStringResource("The task has ended. Open Poki to see the result.")), timeSensitive: true)
+          +                    if completion == .waitingForReply && !self.activity.state.awaitsChatReply { return }
+          +                    let message: LocalizedStringResource = completion == .waitingForReply
+          +                        ? "Open Poki to reply." : "The task has ended. Open Poki to see the result."
+          +                    self.postReply(AppLocalization.text(message), timeSensitive: true)
+                           }
+                       }
+                   }
+          diff --git a/native/ios-app/Poki/Capsule/CapsuleField.swift b/native/ios-app/Poki/Capsule/CapsuleField.swift
+          index 81bf1cd..19540dd 100644
+          --- a/native/ios-app/Poki/Capsule/CapsuleField.swift
+          +++ b/native/ios-app/Poki/Capsule/CapsuleField.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Use the native multiline keyboard.
+           import SwiftUI
+           import UIKit
+
+          @@ -18,7 +19,6 @@ struct CapsuleField: UIViewRepresentable {
+               /// An upright swipe on the field itself, true for up. The text view's own drag wins over a SwiftUI
+               /// gesture around it while it has the keyboard, so the field reads the swipe itself as well.
+               var onSwipe: ((Bool) -> Void)? = nil
+          -    /// Return: the keyboard's Send key, as on the current field.
+               var onMentionReady: ((Bool) -> Void)? = nil
+               var onMentionCaretX: ((CGFloat?) -> Void)? = nil
+               var onSubmit: () -> Void
+          @@ -34,8 +34,8 @@ struct CapsuleField: UIViewRepresentable {
+                   view.adjustsFontForContentSizeCategory = true
+                   view.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+                   view.textContainer.lineFragmentPadding = 0
+          -        view.returnKeyType = .send
+          -        view.enablesReturnKeyAutomatically = true
+          +        view.returnKeyType = .default
+          +        view.enablesReturnKeyAutomatically = false
+                   view.isScrollEnabled = true
+                   view.showsVerticalScrollIndicator = false
+                   // No inline prediction: its grey ghost words sat under the keyboard's marked text (Pinyin
+          @@ -167,15 +167,8 @@ struct CapsuleField: UIViewRepresentable {
+                   }
+
+                   func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+          -            if text == "\n" {
+          -                guard textView.markedTextRange == nil else { return true }
+          -                if let view = textView as? CapsuleTextView {
+          -                    applyPendingText(in: view)
+          -                    publishText(from: view)
+          -                }
+          -                parent.onSubmit()
+          -                return false
+          -            }
+          +            // UITextView handles Return at the caret, selection replacement and IME confirmation.
+          +            // Sending is a separate action on the blue arrow.
+                       return true
+                   }
+
+          diff --git a/native/ios-app/Poki/Chat/ChatModel.swift b/native/ios-app/Poki/Chat/ChatModel.swift
+          index feea194..953aabb 100644
+          --- a/native/ios-app/Poki/Chat/ChatModel.swift
+          +++ b/native/ios-app/Poki/Chat/ChatModel.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Apply effort changes on the next message and surface requests for input.
+           // Modified 2026-12-28 for Poki Live Activity completion.
+           // Modified 2026-12-28 for Poki app links.
+           import Foundation
+          @@ -390,6 +391,7 @@ final class ChatModel {
+               private var questionAnswer: CheckedContinuation<(text: String, picked: Bool)?, Never>?
+               /// The task under way may ask the owner (ask_user): its prompt names the tool and the model has it.
+               private var taskAsks = false
+          +    private var needsApprovalReply = false
+               private var secretQuestionRefusals = 0
+               /// The plan bubble of the task under way.
+               private var planID: UUID?
+          @@ -1203,8 +1205,9 @@ final class ChatModel {
+               }
+
+               private func modelLoop(provider: ModelProvider, model: Model, inSplitView: Bool, sessionID: String) -> PiLoop {
+          +        let options = PiLoop.RequestOptions.chat(provider: provider, model: model, storage: app.storage)
+                   let changedWorkspace = loop.map { $0.inSplitView != inSplitView } ?? false
+          -        if let loop, loop.provider == provider, loop.model.id == model.id,
+          +        if let loop, loop.requestOptions == options, loop.provider == provider, loop.model.id == model.id,
+                      loop.model.baseUrl == model.baseUrl, loop.model.provider == model.provider, loop.model.api == model.api,
+                      loop.model.reasoning == model.reasoning, loop.hasCurrentCustomBackups, loop.sessionID == sessionID,
+                      !changedWorkspace { return loop }
+          @@ -1214,7 +1217,8 @@ final class ChatModel {
+                                                              includeMemoryAttribution: true,
+                                                              includeAskUser: asks && !inSplitView,
+                                                              resultCardMode: .all),
+          -                          inSplitView: inSplitView, carrying: changedWorkspace ? [] : loop?.messages ?? []) { [weak self] call in
+          +                          inSplitView: inSplitView, carrying: changedWorkspace ? [] : loop?.messages ?? [],
+          +                          requestOptions: options) { [weak self] call in
+                       guard let self else { return PokiCore.ToolAnswer(text: "Task stopped. Action not executed.", jpeg: nil, isError: true) }
+                       return await self.perform(call)
+                   }
+          @@ -1232,6 +1236,7 @@ final class ChatModel {
+                                  countedScroll: MessageScroll?, isRetry: Bool, splitViewSession: String? = nil) async -> UUID {
+                   let taskID = UUID()
+                   captureTaskID = taskID
+          +        needsApprovalReply = false
+                   taskStart = Date(); toolCalls = 0; taskResult = nil; taskText = task
+                   countedScrollReplyQuestion = nil
+                   pendingCountedScroll = nil
+          @@ -1448,14 +1453,15 @@ final class ChatModel {
+                           add(.note(.problem(words)))
+                       }
+                   }
+          -        finishPlan(stopped: stopped || waitingForReply)
+          +        let needsReply = waitingForReply || (needsApprovalReply && outcome == .done && taskResult == nil && reply != nil)
+          +        finishPlan(stopped: stopped || needsReply)
+                   if stopped {
+                       app.chatTaskStopped()
+                       if outcome == .manualUnlockRequired { app.stopForManualUnlock(Self.manualUnlockMessage) }
+                       if !usesSplitView { app.finishTask(switching: outcome == .stopped, localTask: localTask) }
+                       else if let localTask { app.clearTaskScreenshots(localTask: localTask) }
+                   } else {
+          -            let completion = ChatCompletion.resolve(completed: outcome == .done, waiting: waitingForReply,
+          +            let completion = ChatCompletion.resolve(completed: outcome == .done, waiting: needsReply,
+                                                               verdict: taskResult?.success, lastCallOK: taskCalls.last?.ok)
+                       app.chatTaskEnded(reply: reply, session: sessionID, acted: toolCalls > 0, inSplitView: usesSplitView,
+                                         result: taskResult?.summary, task: taskText, localTask: localTask, completion: completion)
+          @@ -1792,6 +1798,13 @@ final class ChatModel {
+                       let ids = args["used_memory_ids"] as? [String] ?? []
+                       let taskToken = runToken
+                       showBrowser(opening: name == "web_open")
+          +            let promptID = name == "web_handoff" && PokiBrowser.shared.isOpen ? UUID().uuidString : nil
+          +            if let promptID {
+          +                app.chatQuestionAsked(id: promptID, text: AppLocalization.text(LocalizedStringResource("Poki is waiting for you.")))
+          +            }
+          +            defer {
+          +                if let promptID { app.chatQuestionEnded(id: promptID, answered: !Task.isCancelled) }
+          +            }
+                       return await WebTools.perform(name, arguments: call.arguments, onActionSucceeded: ids.isEmpty ? nil : { [weak self] in
+                           guard let self, self.runToken == taskToken, !self.stopAsked else { return }
+                           self.recordMemoryUse(ids)
+          @@ -2124,6 +2137,7 @@ final class ChatModel {
+                       note.byModel = ApprovalClassifier.modelAnswered(id)
+                       note.reason = note.byModel ? (ApprovalClassifier.verdicts[id]?.reason ?? "") : ""
+                       note.reply = note.byModel && ApprovalClassifier.mode(in: app.storage) == .reply
+          +            needsApprovalReply = note.reply && approved == false
+                       note.answered = Date()
+                       asked = nil
+                       setNote(.approval(note))
+          @@ -2402,6 +2416,7 @@ final class ChatModel {
+               func answerContext(_ approved: Bool?) {
+                   guard let waiting = contextAnswer else { return }
+                   contextAnswer = nil
+          +        if let ask = contextAsk { app.chatQuestionEnded(id: ask.id.uuidString, answered: approved != nil) }
+                   contextAsk = nil
+                   waiting.resume(returning: approved)
+               }
+          @@ -2432,6 +2447,8 @@ final class ChatModel {
+                           approved = await withCheckedContinuation { (waiting: CheckedContinuation<Bool?, Never>) in
+                               contextAnswer = waiting
+                               contextAsk = ask
+          +                    // Never put Screen History contents on the Lock Screen.
+          +                    app.chatQuestionAsked(id: ask.id.uuidString, text: AppLocalization.text(LocalizedStringResource("Review a Screen History request in Poki.")))
+                               Task { [weak self] in
+                                   try? await Task.sleep(for: .seconds(120))
+                                   if self?.contextAsk?.id == ask.id { self?.answerContext(nil) }
+          diff --git a/native/ios-app/Poki/Chat/ChatView.swift b/native/ios-app/Poki/Chat/ChatView.swift
+          index 9f2f542..52d4ba8 100644
+          --- a/native/ios-app/Poki/Chat/ChatView.swift
+          +++ b/native/ios-app/Poki/Chat/ChatView.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Offer a separate effort menu beside Astra while writing.
+           import AVFoundation
+           import Photos
+           import PhotosUI
+          @@ -2031,7 +2032,25 @@ struct ComposerInputView: View {
+                   let visible = showsModelShortcut && (isSettingsPreview || shortcutsVisible)
+                   let hasModel = isSettingsPreview || ModelKeys.hasUsableKey(in: model.storage)
+                   let name = isSettingsPreview || !hasModel ? nil : ModelKeys.selectedShortModelName(in: model.storage)
+          -        return Button {
+          +        let showEffort = name != nil && AstraEffort.applies(to: ModelKeys.selectedProvider(in: model.storage),
+          +                                                            id: ModelKeys.selectedModel(in: model.storage))
+          +        return HStack(spacing: 5) {
+          +            chooseModel(name: name, hasModel: hasModel)
+          +            if showEffort {
+          +                AstraEffortMenu(storage: model.storage, selection: AstraEffort.saved(in: model.storage),
+          +                                diameter: buttonDiameter, hitSide: buttonHitSide)
+          +                    .layoutPriority(1)
+          +            }
+          +        }
+          +        .accessibilityHidden(!visible)
+          +        .allowsHitTesting(visible && taskSettings == nil)
+          +        .modifier(ComposerShortcutReveal(progress: visible ? 1 : 0))
+          +        .animation(expansionAnimation, value: visible)
+          +        .onReceive(NotificationCenter.default.publisher(for: ModelKeys.changed)) { _ in modelVersion += 1 }
+          +    }
+          +
+          +    private func chooseModel(name: String?, hasModel: Bool) -> some View {
+          +        Button {
+                       guard !isSettingsPreview else { previewTaps += 1; return }
+                       settingsPresented = true
+                       resumeEditing = focused
+          @@ -2062,11 +2081,6 @@ struct ComposerInputView: View {
+                   .accessibilityLabel(hasModel ? Text("Model") : Text("Add Model"))
+                   .accessibilityValue(name.map { Text(verbatim: $0) } ?? Text(verbatim: ""))
+                   .accessibilityIdentifier("\(controlIdentifierPrefix).settings.model")
+          -        .accessibilityHidden(!visible)
+          -        .allowsHitTesting(visible && taskSettings == nil)
+          -        .modifier(ComposerShortcutReveal(progress: visible ? 1 : 0))
+          -        .animation(expansionAnimation, value: visible)
+          -        .onReceive(NotificationCenter.default.publisher(for: ModelKeys.changed)) { _ in modelVersion += 1 }
+               }
+
+               private func finishTaskSettings() {
+          @@ -2507,3 +2521,52 @@ struct MentionFloatLayer: View {
+                   .ignoresSafeArea()
+               }
+           }
+          +
+          +/// Keep the effort control separate from the button that opens the model sheet.
+          +private struct AstraEffortMenu: View {
+          +    let storage: PokiStorage
+          +    let selection: AstraEffort
+          +    let diameter: CGFloat
+          +    let hitSide: CGFloat
+          +    @Environment(\.colorScheme) private var scheme
+          +
+          +    private func title(_ value: AstraEffort) -> Text {
+          +        switch value {
+          +        case .low: Text("Low")
+          +        case .medium: Text("Medium")
+          +        case .high: Text("High")
+          +        case .max: Text("Max")
+          +        }
+          +    }
+          +
+          +    var body: some View {
+          +        Menu {
+          +            Picker("Reasoning Effort", selection: Binding<AstraEffort>(get: { selection }, set: { $0.save(in: storage) })) {
+          +                ForEach(AstraEffort.allCases, id: \.self) { effort in
+          +                    title(effort).tag(effort)
+          +                }
+          +            }
+          +            .pickerStyle(.inline)
+          +        } label: {
+          +            ViewThatFits(in: .horizontal) {
+          +                HStack(spacing: 4) {
+          +                    title(selection).font(.subheadline.weight(.medium))
+          +                    Image(systemName: "chevron.down").font(.caption.weight(.semibold))
+          +                }
+          +                .fixedSize()
+          +                .padding(.horizontal, 10)
+          +                Image(systemName: "gauge.with.dots.needle.67percent").frame(width: hitSide)
+          +            }
+          +            .foregroundStyle(Color.accentColor)
+          +            .frame(height: diameter)
+          +            .background(Color.accentColor.opacity(scheme == .dark ? 0.20 : 0.12), in: .capsule)
+          +            .frame(minWidth: hitSide, minHeight: hitSide)
+          +            .contentShape(.interaction, Rectangle())
+          +        }
+          +        .menuOrder(.fixed)
+          +        .dynamicTypeSize(...DynamicTypeSize.large)
+          +        .accessibilityLabel(Text("Reasoning Effort"))
+          +        .accessibilityValue(title(selection))
+          +        .accessibilityIdentifier("composer.settings.astraEffort")
+          +    }
+          +}
+          diff --git a/native/ios-app/Poki/Chat/ModelKeys.swift b/native/ios-app/Poki/Chat/ModelKeys.swift
+          index f024426..038191c 100644
+          --- a/native/ios-app/Poki/Chat/ModelKeys.swift
+          +++ b/native/ios-app/Poki/Chat/ModelKeys.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Keep the Astra chat effort in local preferences.
+           // Modified 2026-12-28 for the unofficial Poki build. Adds an opt-in ChatGPT model.
+           import Foundation
+           import PiSwiftAI
+          @@ -327,6 +328,25 @@ struct ChatModelChoice: Hashable, Identifiable, Sendable {
+               }
+           }
+
+          +/// Only the main ChatGPT 6.3 Astra conversation uses this preference.
+          +enum AstraEffort: String, CaseIterable, Sendable {
+          +    case low, medium, high, max
+          +    static let key = "chat.gpt-6.3-astra.effort"
+          +    static func applies(to provider: ModelProvider, id: String) -> Bool {
+          +        provider == .chatgpt && id == "gpt-6.3-astra"
+          +    }
+          +
+          +    static func saved(in storage: PokiStorage) -> Self {
+          +        storage.defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .low
+          +    }
+          +
+          +    func save(in storage: PokiStorage) {
+          +        guard self != Self.saved(in: storage) else { return }
+          +        storage.defaults.set(rawValue, forKey: Self.key)
+          +        ModelKeys.saved += 1
+          +    }
+          +}
+          +
+           /// The owner's keys and the ChatGPT sign-in, in this iPhone's keychain (the relay key's service, one
+           /// account per provider). A key is only ever sent to its own provider. Nothing here prints or logs a key
+           /// or a token.
+          diff --git a/native/ios-app/Poki/Chat/PiLoop.swift b/native/ios-app/Poki/Chat/PiLoop.swift
+          index 756622e..018eb74 100644
+          --- a/native/ios-app/Poki/Chat/PiLoop.swift
+          +++ b/native/ios-app/Poki/Chat/PiLoop.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Resolve effort for the selected chat separately from voice and decisions.
+           import Foundation
+           import PiSwiftAgent
+           import PiSwiftAI
+          @@ -44,6 +45,17 @@ final class PiLoop {
+
+                   static let standard = RequestOptions(usesModelDefaultThinking: true)
+
+          +        static func chat(provider: ModelProvider, model: Model, storage: PokiStorage) -> Self {
+          +            guard model.reasoning, AstraEffort.applies(to: provider, id: model.id) else { return .standard }
+          +            let level: PiSwiftAgent.ThinkingLevel = switch AstraEffort.saved(in: storage) {
+          +            case .low: .low
+          +            case .medium: .medium
+          +            case .high: .high
+          +            case .max: .max
+          +            }
+          +            return Self(thinkingLevel: level)
+          +        }
+          +
+                   nonisolated func resolvedThinkingLevel(for model: Model) -> PiSwiftAgent.ThinkingLevel {
+                       usesModelDefaultThinking ? PiLoop.defaultThinkingLevel(for: model) : thinkingLevel
+                   }
+          diff --git a/native/ios-app/PokiTests/ComposerReturnTests.swift b/native/ios-app/PokiTests/ComposerReturnTests.swift
+          index 0a7a63d..f40ea50 100644
+          --- a/native/ios-app/PokiTests/ComposerReturnTests.swift
+          +++ b/native/ios-app/PokiTests/ComposerReturnTests.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Check Return, paragraph insertion and explicit submission separately.
+           import SwiftUI
+           import UIKit
+           import XCTest
+          @@ -18,7 +19,7 @@ final class ComposerReturnTests: XCTestCase {
+                   let (field, draft) = try composer()
+                   type("Open Settings", into: field)
+                   settle { draft.text == "Open Settings" }
+          -        XCTAssertFalse(try pressReturn(field))
+          +        try tapSend(field)
+                   settle { field.plainText.isEmpty }
+                   draft.text = "Open Settings"
+                   try await Task.sleep(for: .milliseconds(250))
+          @@ -33,7 +34,7 @@ final class ComposerReturnTests: XCTestCase {
+                   if ProcessInfo.processInfo.arguments.contains("-pokiComposerEchoRecording") {
+                       try await Task.sleep(for: .seconds(1))
+                   }
+          -        XCTAssertFalse(try pressReturn(field))
+          +        try tapSend(field)
+                   settle { field.plainText.isEmpty }
+                   draft.conversationID = "next-conversation"
+                   try await Task.sleep(for: .milliseconds(30))
+          @@ -54,15 +55,32 @@ final class ComposerReturnTests: XCTestCase {
+                   XCTAssertEqual(draft.sent, ["Open Settings"])
+               }
+
+          -    func testReturnSendsTheMessageAndAnEmptyFieldSendsNothing() throws {
+          +    func testReturnStartsParagraphsAtCaretAndLeavesDraftUnsent() throws {
+                   let (field, draft) = try composer()
+          -        XCTAssertFalse(try pressReturn(field))
+          +        XCTAssertEqual(field.returnKeyType, .default)
+          +        XCTAssertFalse(field.enablesReturnKeyAutomatically)
+          +        type("OneTwo", into: field)
+          +        field.selectedRange = NSRange(location: 3, length: 0)
+          +        for _ in 0..<2 {
+          +            XCTAssertTrue(try pressReturn(field))
+          +            type("\n", into: field)
+          +        }
+          +        settle { draft.text == "One\n\nTwo" }
+          +        XCTAssertTrue(draft.sent.isEmpty)
+          +        XCTAssertTrue(field.isFirstResponder)
+          +        try tapSend(field)
+          +        XCTAssertEqual(draft.sent, ["One\n\nTwo"])
+          +    }
+          +
+          +    func testSendButtonSubmitsTheMessageAndAnEmptyFieldSendsNothing() throws {
+          +        let (field, draft) = try composer()
+          +        try tapSend(field)
+                   XCTAssertEqual(draft.sent, [])
+                   XCTAssertEqual(field.plainText, "")
+
+                   type("Open Settings", into: field)
+                   settle { draft.text == "Open Settings" }
+          -        XCTAssertFalse(try pressReturn(field))
+          +        try tapSend(field)
+                   XCTAssertEqual(draft.sent, ["Open Settings"])
+                   settle { field.plainText.isEmpty }
+                   XCTAssertEqual(field.plainText, "")
+          @@ -71,7 +89,7 @@ final class ComposerReturnTests: XCTestCase {
+                   let start = try XCTUnwrap(field.position(from: field.endOfDocument, offset: -4))
+                   field.replace(try XCTUnwrap(field.textRange(from: start, to: field.endOfDocument)), withText: "don’t")
+                   field.delegate?.textViewDidChange?(field)
+          -        XCTAssertFalse(try pressReturn(field))
+          +        try tapSend(field)
+                   XCTAssertEqual(draft.sent, ["Open Settings", "I don’t"])
+               }
+
+          @@ -86,7 +104,7 @@ final class ComposerReturnTests: XCTestCase {
+                   XCTAssertEqual(field.plainText, "nihao")
+                   field.unmarkText()
+                   field.delegate?.textViewDidChange?(field)
+          -        XCTAssertFalse(try pressReturn(field))
+          +        try tapSend(field)
+                   XCTAssertEqual(draft.sent, ["nihao"])
+                   settle { field.plainText.isEmpty }
+               }
+          @@ -266,7 +284,7 @@ final class ComposerReturnTests: XCTestCase {
+                   XCTAssertEqual(field.plainText, "打开", "Lagged Pinyin echo must never overwrite committed Chinese")
+                   XCTAssertEqual(draft.text, "打开")
+
+          -        XCTAssertFalse(try pressReturn(field))
+          +        try tapSend(field)
+                   XCTAssertEqual(draft.sent, ["打开"])
+                   settle { field.plainText.isEmpty }
+               }
+          @@ -329,6 +347,11 @@ final class ComposerReturnTests: XCTestCase {
+                   settle { field.plainText.isEmpty && draft.text.isEmpty }
+               }
+
+          +    private func tapSend(_ field: CapsuleTextView) throws {
+          +        let coordinator = try XCTUnwrap(field.delegate as? CapsuleField.Coordinator)
+          +        coordinator.parent.onSubmit()
+          +    }
+          +
+               private func pressReturn(_ field: CapsuleTextView) throws -> Bool {
+                   try XCTUnwrap(field.delegate?.textView?(field, shouldChangeTextIn: field.selectedRange, replacementText: "\n"))
+               }
+          diff --git a/native/ios-app/PokiTests/LiveActivityTests.swift b/native/ios-app/PokiTests/LiveActivityTests.swift
+          index 67d932e..89878fd 100644
+          --- a/native/ios-app/PokiTests/LiveActivityTests.swift
+          +++ b/native/ios-app/PokiTests/LiveActivityTests.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Cover repeated approvals, questions, app switches and new tasks.
+           // Modified 2026-12-28 for Poki Live Activity completion.
+           import ActivityKit
+           import Darwin
+          @@ -10,6 +11,58 @@ import XCTest
+
+           @MainActor
+           final class LiveActivityTests: XCTestCase {
+          +    func testOwnerRequestsSurviveLateProgressAndReplacement() {
+          +        let c = ActivityController()
+          +        c.update { $0.phase = .working }
+          +        let progress = c.state
+          +        c.update { $0.phase = .question; $0.question = .init(id: "q1", text: "Which?", since: .now) }
+          +        let first = c.state
+          +        c.update { $0.phase = .working }
+          +        XCTAssertEqual(c.state.phase, .question)
+          +        XCTAssertEqual(c.state.face.promptSymbol, "questionmark.circle.fill")
+          +        XCTAssertEqual(c.state.face.link, ActivityLink.chat)
+          +        XCTAssertFalse(ActivityUpdatePolicy.shouldDeliver(progress, over: c.state))
+          +        c.update { $0.phase = .question; $0.question = .init(id: "q2", text: "When?", since: .now) }
+          +        XCTAssertFalse(ActivityUpdatePolicy.shouldDeliver(first, over: c.state))
+          +        XCTAssertTrue(ActivityUpdatePolicy.shouldDeliver(c.state, over: c.state))
+          +        c.update { $0.question = nil; $0.phase = .working }
+          +        c.update {
+          +            $0.phase = .approval
+          +            $0.approval = PendingApproval(id: "a", app: "Clock", summary: "Review", reason: "payment", expires: Date().addingTimeInterval(60))
+          +        }
+          +        let approval = c.state
+          +        c.update { $0.phase = .idle }
+          +        XCTAssertEqual(c.state.phase, .approval)
+          +        XCTAssertEqual(c.state.face.promptSymbol, "exclamationmark.circle.fill")
+          +        XCTAssertEqual(c.state.face.link, ActivityLink.chat)
+          +        c.update { $0.approval = nil; $0.phase = .working }
+          +        XCTAssertFalse(ActivityUpdatePolicy.shouldDeliver(approval, over: c.state))
+          +        c.update { $0.handoff = .init(id: "h", kind: .other, text: "Unlock", app: "Clock", since: .now); $0.phase = .handoff }
+          +        let handoff = c.state
+          +        c.update { $0.phase = .working }
+          +        XCTAssertEqual(c.state.phase, .handoff)
+          +        XCTAssertEqual(c.state.face.promptSymbol, "hand.tap.fill")
+          +        c.update { $0.handoff = nil; $0.phase = .working }
+          +        XCTAssertNil(c.state.face.promptSymbol)
+          +        XCTAssertFalse(ActivityUpdatePolicy.shouldDeliver(handoff, over: c.state))
+          +        XCTAssertEqual(QuestionNotice.after, 5)
+          +        XCTAssertEqual(ApprovalNotice.islandReminderDelay, 5)
+          +    }
+          +
+          +    func testReplyCuesDoNotBecomeSuccessOrLeakIntoTheNextTask() {
+          +        let c = ActivityController()
+          +        c.update { $0.phase = .working }
+          +        c.finishNow(alert: false, completion: .waitingForReply)
+          +        let reply = c.state
+          +        XCTAssertTrue(reply.awaitsChatReply)
+          +        XCTAssertNil(reply.since)
+          +        XCTAssertEqual(reply.face.promptSymbol, "questionmark.circle.fill")
+          +        XCTAssertFalse(reply.face.showsTaskSuccess)
+          +        c.update { $0.phase = .working; $0.headline = "New task" }
+          +        XCTAssertNil(c.state.face.promptSymbol)
+          +        XCTAssertFalse(ActivityUpdatePolicy.shouldDeliver(reply, over: c.state))
+          +    }
+          +
+               func testCompletionReplacesEveryTimerAndNextTaskGetsItsOwnClock() throws {
+                   let activity = ActivityController()
+                   let start = Date().addingTimeInterval(-90)
+          diff --git a/native/ios-app/PokiTests/ModelListsTests.swift b/native/ios-app/PokiTests/ModelListsTests.swift
+          index c0ebe7b..b33717a 100644
+          --- a/native/ios-app/PokiTests/ModelListsTests.swift
+          +++ b/native/ios-app/PokiTests/ModelListsTests.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Cover all four effort choices and provider isolation.
+           // Modified 2026-12-28 for the unofficial Poki build. Tests selection and routing.
+           import Foundation
+           import PiSwiftAI
+          @@ -49,6 +50,26 @@ final class ModelListsTests: XCTestCase {
+                   XCTAssertEqual(ModelKeys.selectedModel(in: storage), old)
+               }
+
+          +    @MainActor
+          +    func testChatEffortIsSavedForAstraOnly() throws {
+          +        let model = try XCTUnwrap(ModelProvider.knownModel(provider: "openai-codex", id: "gpt-6.3-astra"))
+          +        let sol = try XCTUnwrap(ModelProvider.knownModel(provider: "openai-codex", id: "gpt-6.2-sol"))
+          +        let levels = getSupportedThinkingLevels(model).map { $0.rawValue }
+          +        func request() -> PiLoop.RequestOptions {
+          +            PiLoop.RequestOptions.chat(provider: .chatgpt, model: model, storage: storage)
+          +        }
+          +        XCTAssertEqual(request().thinkingLevel, .low)
+          +        for level in AstraEffort.allCases {
+          +            level.save(in: storage)
+          +            XCTAssertTrue(levels.contains(level.rawValue))
+          +            XCTAssertEqual(request().resolvedThinkingLevel(for: model).rawValue, level.rawValue)
+          +            XCTAssertEqual(PiLoop.RequestOptions.chat(provider: .chatgpt, model: sol, storage: storage), .standard)
+          +            XCTAssertEqual(PiLoop.RequestOptions.chat(provider: .custom, model: model, storage: storage), .standard)
+          +        }
+          +        storage.defaults.set("invalid", forKey: AstraEffort.key)
+          +        XCTAssertEqual(request().thinkingLevel, .low)
+          +    }
+          +
+               func testAstra63UsesItsOwnIDAndCodexTransport() throws {
+                   let id = "gpt-6.3-astra"
+                   let model = try XCTUnwrap(ModelProvider.knownModel(provider: "openai-codex", id: id))
+          diff --git a/native/ios-app/Shared/ActivityFace.swift b/native/ios-app/Shared/ActivityFace.swift
+          index 6aa4412..5d757f7 100644
+          --- a/native/ios-app/Shared/ActivityFace.swift
+          +++ b/native/ios-app/Shared/ActivityFace.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Make pending approvals, questions and handoffs visible at every island size.
+           // Modified 2026-12-28 for Poki app links and Live Activity completion.
+           import Foundation
+
+          @@ -70,6 +71,16 @@ struct ActivityFace: Hashable {
+               static let successSymbol = "checkmark.circle"
+               var showsTaskSuccess: Bool { compact == .symbol(Self.successSymbol, .done) }
+
+          +    /// Small islands may only have room for one symbol. Make each waiting state distinct.
+          +    var promptSymbol: String? {
+          +        switch bottom {
+          +        case .approval: "exclamationmark.circle.fill"
+          +        case .answer: "questionmark.circle.fill"
+          +        case .handoff: "hand.tap.fill"
+          +        default: nil
+          +        }
+          +    }
+          +
+               enum Meta: Hashable {
+                   case none
+                   /// A short count or location ("2 of 6", "Settings").
+          @@ -199,6 +210,10 @@ extension PokiActivityAttributes.Event {
+           }
+
+           extension PokiState {
+          +    // A turn that ends by asking for a reply has no running tool or approval to resume.
+          +    static let replyHeadline = "Waiting for a chat reply"
+          +    var awaitsChatReply: Bool { phase == .stopped && headline == Self.replyHeadline }
+          +
+               static let openPokiFirst = "Open Poki first"
+               static var authorizationInstructions: String {
+                   String(activity: "After restarting your iPhone, start a task in Poki and tap Allow when prompted.")
+          @@ -275,7 +290,11 @@ extension PokiState {
+                   face.endsTalk = voice != nil && (phase == .idle || phase == .working) && !stale
+                   face.talkGlow = voice != nil && !stale
+                   face.shieldsTaps = !stale && !needsPokiInFront && ([.working, .approval, .deciding, .handoff].contains(phase) || voice != nil)
+          -        if face.shieldsTaps, face.link == ActivityLink.chat { face.link = ActivityLink.activity }
+          +        // The compact island should open the chat during a pause. The expanded approval
+          +        // still shields stray taps around its authenticated Allow and Deny controls.
+          +        if face.shieldsTaps, face.link == ActivityLink.chat, phase != .approval, phase != .question {
+          +            face.link = ActivityLink.activity
+          +        }
+                   // A fresh event ("Started", "Denied") shows beside the app's name for a few seconds. An app
+                   // switch is the app's name itself, already there; so is a word the face already says (Done
+                   // over a finished run, Paired over Paired), which said twice read as a fault (ESP-954).
+          @@ -359,6 +378,12 @@ extension PokiState {
+                           thumbnail: hasThumbnail ? .large : .none,
+                           compact: .symbol(ActivityFace.successSymbol, .done))
+                   case .stopped:
+          +            if awaitsChatReply {
+          +                return ActivityFace(
+          +                    symbol: "questionmark.bubble.fill", bear: .needs, size: .asking,
+          +                    meta: .none, content: StatusWord.needsAnswer.text, bottom: .answer,
+          +                    compact: .text(String(activity: "Answer?"), .accent))
+          +            }
+                       return ActivityFace(
+                           symbol: "stop.circle.fill",
+                           bear: .paused, size: .low,
+          @@ -426,7 +451,7 @@ extension PokiState {
+                           content: handoff.line,
+                           subtitle: handoff.detail, subtitleLines: 2,
+                           bottom: .handoff(id: handoff.id),
+          -                compact: .symbol("hand.tap.fill", .accent))
+          +                compact: .waiting(String(activity: "Your turn"), handoff.since))
+                   case .question:
+                       guard let question else { return quietFace }
+                       return ActivityFace(
+          diff --git a/native/ios-app/Shared/ActivityViews.swift b/native/ios-app/Shared/ActivityViews.swift
+          index 67fcc2e..78e03b8 100644
+          --- a/native/ios-app/Shared/ActivityViews.swift
+          +++ b/native/ios-app/Shared/ActivityViews.swift
+          @@ -1,3 +1,4 @@
+          +// Modified 2026-12-29 for Poki 3217. Draw a clear waiting mark in the narrow and minimal presentations.
+           // Modified 2026-12-28 for Poki Live Activity completion.
+           // The Live Activity's views. The structure (one card per surface drawn from one presentation, the
+           // expanded island's content under the camera, the approval buttons, the compact status) is ported
+          @@ -404,11 +405,13 @@ struct CompactTrailing: View {
+               var body: some View {
+                   let palette = theme.island
+                   LimitedWidth { narrow in
+          -            if narrow { self.narrow(palette) } else { wide(palette) }
+          +            if narrow, let symbol = face.promptSymbol {
+          +                TaskPromptMark(symbol: symbol)
+          +            } else if narrow { self.narrow(palette) } else { wide(palette) }
+                   }
+                   .environment(\.colorScheme, .dark)
+                   // Discard the system's counting Text when switching to or from the final check.
+          -        .id(face.showsTaskSuccess)
+          +        .id(face.promptSymbol ?? (face.showsTaskSuccess ? "success" : "progress"))
+                   .animation(dimmed ? nil : ActivityMotion.step, value: face.compact)
+               }
+
+          @@ -525,6 +528,8 @@ struct MinimalView: View {
+                   if face.showsTaskSuccess {
+                       TaskSuccessMark(side: 21)
+                           .frame(width: ActivityMetrics.narrowCircle, height: ActivityMetrics.narrowCircle)
+          +        } else if let symbol = face.promptSymbol {
+          +            TaskPromptMark(symbol: symbol)
+                   } else {
+                       bear
+                   }
+          @@ -707,6 +712,23 @@ private struct MetaCluster: View {
+               }
+           }
+
+          +private struct TaskPromptMark: View {
+          +    let symbol: String
+          +    var body: some View {
+          +        let approval = symbol == "exclamationmark.circle.fill"
+          +        let label = approval ? String(activity: "Allow?") :
+          +            (symbol == "hand.tap.fill" ? String(activity: "Your turn") : String(activity: "Answer?"))
+          +        Image(systemName: symbol)
+          +            .renderingMode(.template)
+          +            .resizable()
+          +            .scaledToFit()
+          +            .foregroundStyle(approval ? Color(red: 1, green: 0.69, blue: 0.20) : Color(red: 0.25, green: 0.70, blue: 1))
+          +            .frame(width: 21, height: 21)
+          +            .frame(width: ActivityMetrics.narrowCircle, height: ActivityMetrics.narrowCircle)
+          +            .accessibilityLabel(Text(verbatim: label))
+          +    }
+          +}
+          +
+           /// One green glyph gives the check and its ring equal contrast in every island size.
+           private struct TaskSuccessMark: View {
+               var side: CGFloat
+          diff --git a/native/ios-app/Shared/Localizable.xcstrings b/native/ios-app/Shared/Localizable.xcstrings
+          index 2198854..5a77444 100644
+          --- a/native/ios-app/Shared/Localizable.xcstrings
+          +++ b/native/ios-app/Shared/Localizable.xcstrings
+          @@ -1,6 +1,182 @@
+           {
+             "sourceLanguage": "en",
+             "strings": {
+          +    "Reasoning Effort": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Reasoning Effort"
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "推理强度"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "推理強度"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "Low": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Low"
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "低"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "低"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "Medium": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Medium"
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "中"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "中"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "High": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "High"
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "高"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "高"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "Max": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Max"
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "最高"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "最高"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "Review a Screen History request in Poki.": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Review a Screen History request in Poki."
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "请在 Poki 中查看屏幕历史记录请求。"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "請在 Poki 中查看螢幕歷史記錄請求。"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "Open Poki to reply.": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Open Poki to reply."
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "打开 Poki 回复。"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "打開 Poki 回覆。"
+          +          }
+          +        }
+          +      }
+          +    },
+          +    "Poki is waiting for you.": {
+          +      "localizations": {
+          +        "en": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Poki is waiting for you."
+          +          }
+          +        },
+          +        "zh-Hans": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Poki 正在等你。"
+          +          }
+          +        },
+          +        "zh-Hant": {
+          +          "stringUnit": {
+          +            "state": "translated",
+          +            "value": "Poki 正在等你。"
+          +          }
+          +        }
+          +      }
+          +    },
+               "Paired control active": {
+                 "localizations": {
+                   "en": {
+          POKI_3217
+          xcrun swiftc -parse native/ios-app/Poki/Activity/ActivityController.swift native/ios-app/Poki/Activity/ApprovalNotice.swift native/ios-app/Poki/App/AppModel.swift native/ios-app/Poki/Capsule/CapsuleField.swift native/ios-app/Poki/Chat/ChatModel.swift native/ios-app/Poki/Chat/ChatView.swift native/ios-app/Poki/Chat/ModelKeys.swift native/ios-app/Poki/Chat/PiLoop.swift native/ios-app/PokiTests/ComposerReturnTests.swift native/ios-app/PokiTests/LiveActivityTests.swift native/ios-app/PokiTests/ModelListsTests.swift native/ios-app/Shared/ActivityFace.swift native/ios-app/Shared/ActivityViews.swift
+          git diff --check -- native/ios-app
           git add -u -- native/ios-app
           python3 - <<'PY'
           from pathlib import Path
@@ -981,6 +2079,12 @@ jobs:
           assert (ios/"Chat/ChatModel.swift").read_text().count("ChatCompletion.resolve(") == 2
           assert "case .unsuccessful: stopRun()" in (ios/"Activity/ActivityController.swift").read_text()
           print("Task results and Dynamic Island completion verified.")
+          assert "AstraEffortMenu" in (ios/"Chat/ChatView.swift").read_text()
+          assert "loop.requestOptions == options" in (ios/"Chat/ChatModel.swift").read_text()
+          assert "view.returnKeyType = .default" in (ios/"Capsule/CapsuleField.swift").read_text()
+          assert "TaskPromptMark" in (ios.parent/"Shared/ActivityViews.swift").read_text()
+          assert "ActivityUpdatePolicy.shouldDeliver" in (ios/"Activity/ActivityController.swift").read_text()
+          print("Multiline chat, effort and owner request paths verified.")
           print("On-device signing, paired default, Live Activity and standard session guard verified.")
           PY
           git diff --cached --stat
@@ -994,7 +2098,7 @@ jobs:
         uses: ./.github/actions/build-ipa
         with:
           version: '0.5.7'
-          build: '3216'
+          build: '3217'
           editions: external
 
       - name: Check packaging and model ID in the compiled app
@@ -1015,7 +2119,7 @@ jobs:
               assert app["CFBundleIdentifier"] == "nz.zheha.poki.astratest"
               assert app["CFBundleDisplayName"] == widget["CFBundleDisplayName"] == "Poki"
               assert app["CFBundleName"] == "Poki"
-              assert str(app["CFBundleVersion"]) == str(widget["CFBundleVersion"]) == "3216"
+              assert str(app["CFBundleVersion"]) == str(widget["CFBundleVersion"]) == "3217"
               assert app["CFBundleShortVersionString"] == "0.5.7"
               assert app["DTXcodeBuild"] == "27B52"
               assert widget["CFBundleIdentifier"] == app["CFBundleIdentifier"] + ".widgets"
