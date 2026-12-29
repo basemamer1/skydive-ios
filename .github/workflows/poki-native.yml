@@ -884,7 +884,7 @@ jobs:
                        return ActivityFace(
                            symbol: "stop.circle.fill",
           diff --git a/native/ios-app/Shared/ActivityViews.swift b/native/ios-app/Shared/ActivityViews.swift
-          index d55be68..469b5b7 100644
+          index d55be68..67fcc2e 100644
           --- a/native/ios-app/Shared/ActivityViews.swift
           +++ b/native/ios-app/Shared/ActivityViews.swift
           @@ -1,3 +1,4 @@
@@ -901,7 +901,7 @@ jobs:
                    .animation(dimmed ? nil : ActivityMotion.step, value: face.compact)
                }
 
-          @@ -514,12 +517,20 @@ private struct NarrowBear: View {
+          @@ -514,17 +517,25 @@ private struct NarrowBear: View {
                }
            }
 
@@ -924,6 +924,12 @@ jobs:
                    let side = ActivityMetrics.circleBear
                    let inset = ActivityMetrics.compactClip
                    let origin = face.bear.circleOrigin
+                   let circle = ActivityMetrics.compactHeight
+          -        LimitedWidth { narrow in
+          +        return LimitedWidth { narrow in
+                       if narrow {
+                           NarrowBear(bear: face.bear)
+                       } else {
           @@ -696,14 +707,30 @@ private struct MetaCluster: View {
                }
            }
